@@ -9,7 +9,7 @@
 	<version>1.0-SNAPSHOT</version>
 	<packaging>jar</packaging>
 
-	<name>Azure Java Functions E2E Tests</name>
+	<name>Azure Java Functions Emulated Tests</name>
 
 	<parent>
 		<groupId>org.springframework.boot</groupId>
@@ -23,7 +23,6 @@
 		<java.version>1.8</java.version>
 		<azure.functions.maven.plugin.version>1.38.0</azure.functions.maven.plugin.version>
 		<azure.functions.java.library.version>3.1.0</azure.functions.java.library.version>
-		<azure.functions.java.library.sql.version>2.1.0</azure.functions.java.library.sql.version>
 		<durabletask.azure.functions>1.0.0-beta.1</durabletask.azure.functions>
 		<functionAppName>azure-functions-java-emulatedtests</functionAppName>
 		<functionAppRegion>westus</functionAppRegion>
@@ -66,19 +65,9 @@
 			<version>${azure.functions.java.library.version}</version>
 		</dependency>
 		<dependency>
-            <groupId>com.microsoft.azure.functions</groupId>
-            <artifactId>azure-functions-java-library-sql</artifactId>
-            <version>${azure.functions.java.library.sql.version}</version>
-        </dependency>
-		<dependency>
 			<groupId>com.microsoft</groupId>
 			<artifactId>durabletask-azure-functions</artifactId>
 			<version>${durabletask.azure.functions}</version>
-		</dependency>
-		<dependency>
-			<groupId>org.apache.httpcomponents</groupId>
-			<artifactId>httpclient</artifactId>
-			<version>4.5.13</version>
 		</dependency>
 		<dependency>
 			<groupId>com.google.guava</groupId>
