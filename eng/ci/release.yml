@@ -1,12 +1,31 @@
-# Java worker release pipeline.
+# Manually queued Java worker release pipeline.
 #
-# GitHub access uses the shared `Azure` GitHub service connection, which issues
-# short-lived Azure Pipelines GitHub App installation tokens. No personal access
-# token or user identity is involved. Each checkout persists that token so later
-# steps can push and call the GitHub API without handling a secret.
+# Queue with action=prepare and a new X.Y.Z version to create release/X.Y.Z,
+# then wait for java-worker.official to pass on that branch. Queue again with
+# action=publish, the same version, and that successful official build selected
+# under Resources. Publish creates the package, version tag, and a draft GitHub
+# release, then opens the Host dev PR and the worker merge-back PR.
+#
+# GitHub access uses the shared Azure GitHub App installation token. No personal
+# access token or user identity is involved. Host integration opens one PR to
+# dev, following the current Host template; in-proc is no longer maintained.
 
 trigger: none
 pr: none
+
+parameters:
+  - name: action
+    displayName: 'Action'
+    type: string
+    default: preflight
+    values:
+      - preflight
+      - prepare
+      - publish
+  - name: version
+    displayName: 'Release version (X.Y.Z)'
+    type: string
+    default: ''
 
 resources:
   repositories:
@@ -19,6 +38,11 @@ resources:
       name: Azure/azure-functions-host
       endpoint: Azure
       ref: refs/heads/dev
+  pipelines:
+    - pipeline: officialBuild
+      source: java-worker.official
+      project: internal
+      trigger: none
 
 extends:
   template: v1/1ES.Official.PipelineTemplate.yml@1es
@@ -42,37 +66,442 @@ extends:
             steps:
               - checkout: self
                 path: s/worker
+                fetchDepth: 0
                 persistCredentials: true
               - checkout: host
                 path: s/host
+                fetchDepth: 0
                 persistCredentials: true
 
               - pwsh: |
                   Import-Module "$(Pipeline.Workspace)/s/worker/eng/ci/scripts/JavaWorkerRelease.psm1" -Force
 
                   $worker = 'Azure/azure-functions-java-worker'
-                  $host_ = 'Azure/azure-functions-host'
-                  $workerPath = '$(Pipeline.Workspace)/s/worker'
-                  $hostPath = '$(Pipeline.Workspace)/s/host'
-                  $workerAuth = Get-GitHubAuthorization -RepositoryPath $workerPath -Repository $worker
-                  $hostAuth = Get-GitHubAuthorization -RepositoryPath $hostPath -Repository $host_
-
-                  $results = [System.Collections.Generic.List[object]]::new()
-                  function Add-Result([string] $check, [string] $outcome) {
-                    $results.Add([pscustomobject]@{ Check = $check; Result = $outcome })
+                  $hostRepository = 'Azure/azure-functions-host'
+                  $workerPath = "$(Pipeline.Workspace)/s/worker"
+                  $hostPath = "$(Pipeline.Workspace)/s/host"
+                  $version = $env:RELEASE_VERSION
+                  if ($env:ACTION -ne 'preflight' -and -not (Test-ReleaseVersion -Version $version)) {
+                    throw "Release version '$version' must be a strict X.Y.Z version."
                   }
 
-                  Add-Result 'worker: git push (dry run)' (Test-GitPushAccess -RepositoryPath $workerPath -ProbeRef 'refs/heads/preflight/probe')
-                  Add-Result 'host: git push (dry run)' (Test-GitPushAccess -RepositoryPath $hostPath -ProbeRef 'refs/heads/java/preflight-probe')
-                  Add-Result 'worker: POST releases' (Test-GitHubWriteEndpoint -Authorization $workerAuth -Path "repos/$worker/releases")
-                  Add-Result 'worker: POST pulls' (Test-GitHubWriteEndpoint -Authorization $workerAuth -Path "repos/$worker/pulls")
-                  Add-Result 'host: POST pulls' (Test-GitHubWriteEndpoint -Authorization $hostAuth -Path "repos/$host_/pulls")
-                  Add-Result 'worker token: POST host pulls' (Test-GitHubWriteEndpoint -Authorization $workerAuth -Path "repos/$host_/pulls")
+                  $workerAuth = Get-GitHubAuthorization -RepositoryPath $workerPath -Repository $worker
+                  $hostAuth = Get-GitHubAuthorization -RepositoryPath $hostPath -Repository $hostRepository
+                  $workerPush = Test-GitPushAccess -RepositoryPath $workerPath -ProbeRef 'refs/heads/preflight/probe'
+                  $hostPush = Test-GitPushAccess -RepositoryPath $hostPath -ProbeRef 'refs/heads/java/preflight-probe'
+                  $workerReleasePost = Test-GitHubWriteEndpoint -Authorization $workerAuth -Path "repos/$worker/releases"
+                  $workerPullPost = Test-GitHubWriteEndpoint -Authorization $workerAuth -Path "repos/$worker/pulls"
+                  $hostPullPost = Test-GitHubWriteEndpoint -Authorization $hostAuth -Path "repos/$hostRepository/pulls"
+                  $crossRepoPullPost = Test-GitHubWriteEndpoint -Authorization $workerAuth -Path "repos/$hostRepository/pulls"
 
-                  $results | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
+                  [pscustomobject]@{ Check = 'worker: git push (dry run)'; Result = $workerPush }
+                  [pscustomobject]@{ Check = 'host: git push (dry run)'; Result = $hostPush }
+                  [pscustomobject]@{ Check = 'worker: POST releases'; Result = $workerReleasePost }
+                  [pscustomobject]@{ Check = 'worker: POST pulls'; Result = $workerPullPost }
+                  [pscustomobject]@{ Check = 'host: POST pulls'; Result = $hostPullPost }
+                  [pscustomobject]@{ Check = 'worker token: POST host pulls'; Result = $crossRepoPullPost }
 
-                  Write-Host 'Worker rulesets as seen by the app:'
-                  Get-RulesetBypass -Authorization $workerAuth -Repository $worker | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
-                  Write-Host 'Host rulesets as seen by the app:'
-                  Get-RulesetBypass -Authorization $hostAuth -Repository $host_ | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
+                  if (-not $workerPush -or -not $hostPush) {
+                    throw 'The Azure Pipelines GitHub App cannot push to one or both repositories.'
+                  }
+                  if ($workerReleasePost -ne 422 -or $workerPullPost -ne 422 -or $hostPullPost -ne 422 -or $crossRepoPullPost -ne 422) {
+                    throw "GitHub write permission probe returned an unexpected status. Expected HTTP 422, got worker releases=$workerReleasePost, worker pulls=$workerPullPost, host pulls=$hostPullPost, cross-repository host pulls=$crossRepoPullPost."
+                  }
+
+                  $workerRulesets = @(Get-RulesetBypass -Authorization $workerAuth -Repository $worker)
+                  $releaseRuleset = $workerRulesets | Where-Object { $_.Include -eq 'refs/heads/release/*' -and $_.Rules -match 'creation' }
+                  $tagRuleset = $workerRulesets | Where-Object { $_.Include -eq 'refs/tags/*' -and $_.Rules -match 'creation' }
+                  if (-not $releaseRuleset -or $releaseRuleset.CanBypass -ne 'always') {
+                    throw 'The Azure Pipelines GitHub App must have Always allow bypass on the Java worker release-branch ruleset.'
+                  }
+                  if (-not $tagRuleset -or $tagRuleset.CanBypass -ne 'always') {
+                    throw 'The Azure Pipelines GitHub App must have Always allow bypass on the Java worker tag ruleset.'
+                  }
+
+                  Write-Host "Release branch bypass: $($releaseRuleset.CanBypass)"
+                  Write-Host "Tag bypass: $($tagRuleset.CanBypass)"
                 displayName: 'Probe GitHub permissions'
+                env:
+                  ACTION: ${{ parameters.action }}
+                  RELEASE_VERSION: ${{ parameters.version }}
+
+      - stage: PrepareRelease
+        displayName: 'Prepare release branch'
+        dependsOn: Preflight
+        condition: and(succeeded(), eq('${{ parameters.action }}', 'prepare'))
+        jobs:
+          - job: Prepare
+            displayName: 'Create release branch and set Maven version'
+            steps:
+              - checkout: self
+                path: s/worker
+                fetchDepth: 0
+                fetchTags: true
+                persistCredentials: true
+
+              - pwsh: |
+                  Import-Module "$(Pipeline.Workspace)/s/worker/eng/ci/scripts/JavaWorkerRelease.psm1" -Force
+                  $workerPath = "$(Pipeline.Workspace)/s/worker"
+                  $version = $env:RELEASE_VERSION
+                  if (-not (Test-ReleaseVersion -Version $version)) {
+                    throw "Release version '$version' must be a strict X.Y.Z version."
+                  }
+
+                  git -C $workerPath config user.name 'Azure Functions Release Pipeline'
+                  git -C $workerPath config user.email 'azfunc-release@noreply.github.com'
+                  git -C $workerPath fetch origin '+refs/heads/dev:refs/remotes/origin/dev'
+                  if ($LASTEXITCODE -ne 0) { throw 'Fetching dev failed.' }
+
+                  $branch = "release/$version"
+                  $remote = git -C $workerPath ls-remote --heads origin "refs/heads/$branch"
+                  if ($LASTEXITCODE -ne 0) { throw "Checking remote branch '$branch' failed." }
+
+                  if ($remote) {
+                    git -C $workerPath fetch origin "+refs/heads/$branch:refs/remotes/origin/$branch"
+                    if ($LASTEXITCODE -ne 0) { throw "Fetching existing branch '$branch' failed." }
+                    git -C $workerPath checkout -B $branch "refs/remotes/origin/$branch"
+                    if ($LASTEXITCODE -ne 0) { throw "Checking out existing branch '$branch' failed." }
+
+                    $releaseInfo = Assert-ReleaseBranchVersionChange -RepositoryPath $workerPath -BaseRef 'refs/remotes/origin/dev' -BranchRef "refs/heads/$branch" -Version $version
+                    Write-Host "Release branch '$branch' already exists with the requested version."
+                    Write-Host "Validated only the POM version change from $($releaseInfo.BaseVersion) to $version."
+                    exit 0
+                  }
+
+                  $tag = git -C $workerPath ls-remote --tags origin "refs/tags/$version"
+                  if ($LASTEXITCODE -ne 0) { throw "Checking remote tag '$version' failed." }
+                  if ($tag) { throw "Tag '$version' already exists; choose a new release version." }
+
+                  $currentVersion = Get-WorkerPomVersion -RepositoryPath $workerPath
+                  if (-not (Test-ReleaseVersion -Version $currentVersion)) {
+                    throw "Current pom.xml version '$currentVersion' is not a strict X.Y.Z version."
+                  }
+                  if ([version]::Parse($version) -le [version]::Parse($currentVersion)) {
+                    throw "Release version '$version' must be greater than the current dev version '$currentVersion'."
+                  }
+
+                  git -C $workerPath checkout -b $branch refs/remotes/origin/dev
+                  if ($LASTEXITCODE -ne 0) { throw "Creating branch '$branch' failed." }
+                  Set-WorkerPomVersion -RepositoryPath $workerPath -Version $version
+                  if ((Get-WorkerPomVersion -RepositoryPath $workerPath) -ne $version) {
+                    throw "pom.xml did not retain the requested release version '$version'."
+                  }
+                  git -C $workerPath add -- pom.xml
+                  if ($LASTEXITCODE -ne 0) { throw 'Staging pom.xml failed.' }
+                  git -C $workerPath diff --cached --quiet -- pom.xml
+                  $diffExitCode = $LASTEXITCODE
+                  if ($diffExitCode -eq 1) {
+                    git -C $workerPath commit -m "Update Java worker version to $version"
+                    if ($LASTEXITCODE -ne 0) { throw 'Committing the release version change failed.' }
+                  }
+                  elseif ($diffExitCode -ne 0) {
+                    throw 'Checking the staged pom.xml change failed.'
+                  }
+
+                  $releaseInfo = Assert-ReleaseBranchVersionChange -RepositoryPath $workerPath -BaseRef 'refs/remotes/origin/dev' -BranchRef "refs/heads/$branch" -Version $version
+                  Write-Host "Validated only the POM version change from $($releaseInfo.BaseVersion) to $version."
+                  git -C $workerPath push origin "HEAD:refs/heads/$branch"
+                  if ($LASTEXITCODE -ne 0) {
+                    throw "Pushing release branch '$branch' failed. Rerun after checking whether another run created it."
+                  }
+                  Write-Host "Created https://github.com/$($env:WORKER_REPOSITORY)/tree/$branch"
+                displayName: 'Create release branch'
+                env:
+                  RELEASE_VERSION: ${{ parameters.version }}
+                  WORKER_REPOSITORY: Azure/azure-functions-java-worker
+
+      - stage: PublishRelease
+        displayName: 'Publish package and prepare release'
+        dependsOn: Preflight
+        condition: and(succeeded(), eq('${{ parameters.action }}', 'publish'))
+        jobs:
+          - job: Publish
+            displayName: 'Verify official build, publish package, and open PRs'
+            steps:
+              - checkout: self
+                path: s/worker
+                fetchDepth: 0
+                fetchTags: true
+                persistCredentials: true
+              - checkout: host
+                path: s/host
+                fetchDepth: 0
+                persistCredentials: true
+              - download: officialBuild
+                artifact: drop
+                displayName: 'Download official build package'
+
+              - pwsh: |
+                  Import-Module "$(Pipeline.Workspace)/s/worker/eng/ci/scripts/JavaWorkerRelease.psm1" -Force
+                  $version = $env:RELEASE_VERSION
+                  if (-not (Test-ReleaseVersion -Version $version)) {
+                    throw "Release version '$version' must be a strict X.Y.Z version."
+                  }
+                  $expectedBranch = "refs/heads/release/$version"
+                  if ($env:OFFICIAL_BUILD_BRANCH -ne $expectedBranch) {
+                    throw "Selected official build branch '$($env:OFFICIAL_BUILD_BRANCH)' does not match '$expectedBranch'."
+                  }
+                  $buildCommit = $env:OFFICIAL_BUILD_COMMIT
+                  if ($buildCommit -notmatch '^[0-9a-fA-F]{40}$') {
+                    throw "Selected official build source commit '$buildCommit' is not a full Git SHA."
+                  }
+                  if ($env:OFFICIAL_BUILD_RUN_ID -notmatch '^\d+$' -or
+                      $env:OFFICIAL_BUILD_PROJECT_ID -notmatch '^[0-9a-fA-F-]{36}$' -or
+                      [string]::IsNullOrWhiteSpace($env:SYSTEM_ACCESSTOKEN) -or
+                      [string]::IsNullOrWhiteSpace($env:SYSTEM_COLLECTIONURI)) {
+                    throw 'The selected official build run metadata or Azure Pipelines access token is unavailable.'
+                  }
+                  $buildUri = "$($env:SYSTEM_COLLECTIONURI.TrimEnd('/'))/$($env:OFFICIAL_BUILD_PROJECT_ID)/_apis/build/builds/$($env:OFFICIAL_BUILD_RUN_ID)?api-version=7.1"
+                  $officialRun = Invoke-RestMethod -Uri $buildUri -Method Get -Headers @{ Authorization = "Bearer $($env:SYSTEM_ACCESSTOKEN)" }
+                  if ($officialRun.status -ne 'completed' -or $officialRun.result -ne 'succeeded') {
+                    throw "Selected official build run $($env:OFFICIAL_BUILD_RUN_ID) is $($officialRun.status) with result '$($officialRun.result)'; only completed successful runs may be published."
+                  }
+                  Write-Host "Selected official build run completed with result '$($officialRun.result)'."
+
+                  $workerPath = "$(Pipeline.Workspace)/s/worker"
+                  $artifactPath = Join-Path $env:PIPELINE_WORKSPACE 'officialBuild/drop'
+                  $packages = @(Get-ChildItem -Path $artifactPath -Filter '*.nupkg' -File -Recurse | Where-Object { $_.Name -notlike '*.symbols.nupkg' })
+                  if ($packages.Count -ne 1) {
+                    throw "Expected one non-symbol NuGet package in '$artifactPath', found $($packages.Count)."
+                  }
+                  $metadata = Get-NuGetPackageMetadata -PackagePath $packages[0].FullName
+                  if ($metadata.Id -ne 'Microsoft.Azure.Functions.JavaWorker' -or $metadata.Version -ne $version) {
+                    throw "Selected package is '$($metadata.Id)' version '$($metadata.Version)', expected Microsoft.Azure.Functions.JavaWorker $version."
+                  }
+                  $existingPackagePath = Join-Path $env:AGENT_TEMPDIRECTORY "java-worker-$version-existing.nupkg"
+                  $packageName = [uri]::EscapeDataString($metadata.Id)
+                  $packageVersion = [uri]::EscapeDataString($version)
+                  $packageUri = "https://pkgs.dev.azure.com/$($env:ARTIFACTS_ORGANIZATION)/$($env:ARTIFACTS_FEED_PROJECT_ID)/_apis/packaging/feeds/$($env:ARTIFACTS_FEED_ID)/nuget/packages/$packageName/versions/$packageVersion/content?api-version=7.1-preview.1"
+                  try {
+                    $existingPackage = Invoke-WebRequest -Uri $packageUri -Method Get -Headers @{ Authorization = "Bearer $($env:SYSTEM_ACCESSTOKEN)" } -OutFile $existingPackagePath -SkipHttpErrorCheck
+                    if ($existingPackage.StatusCode -eq 200) {
+                      $selectedHash = (Get-FileHash -LiteralPath $packages[0].FullName -Algorithm SHA256).Hash
+                      $existingHash = (Get-FileHash -LiteralPath $existingPackagePath -Algorithm SHA256).Hash
+                      if ($selectedHash -ne $existingHash) {
+                        throw "Feed package $($metadata.Id) $version does not match the selected official build artifact."
+                      }
+                      Write-Host "The identical package version already exists in the feed; publication is an idempotent retry."
+                      Write-Host '##vso[task.setvariable variable=packageAlreadyPublished]true'
+                    }
+                    elseif ($existingPackage.StatusCode -eq 404) {
+                      Write-Host '##vso[task.setvariable variable=packageAlreadyPublished]false'
+                    }
+                    else {
+                      throw "Checking existing feed package $($metadata.Id) $version failed with HTTP $($existingPackage.StatusCode)."
+                    }
+                  }
+                  finally {
+                    if (Test-Path -LiteralPath $existingPackagePath) {
+                      Remove-Item -LiteralPath $existingPackagePath -Force
+                    }
+                  }
+                  git -C $workerPath fetch origin '+refs/heads/dev:refs/remotes/origin/dev'
+                  if ($LASTEXITCODE -ne 0) { throw 'Fetching dev failed.' }
+                  git -C $workerPath fetch origin "+refs/heads/release/$version:refs/remotes/origin/release/$version"
+                  if ($LASTEXITCODE -ne 0) { throw "Fetching release/$version failed." }
+                  $branchCommit = git -C $workerPath rev-parse "refs/remotes/origin/release/$version"
+                  if ($LASTEXITCODE -ne 0) { throw "Resolving release/$version failed." }
+                  if ($branchCommit -ne $buildCommit) {
+                    throw "Selected official build commit $buildCommit is not the current release/$version tip $branchCommit."
+                  }
+                  git -C $workerPath cat-file -e "$($buildCommit)^{commit}"
+                  if ($LASTEXITCODE -ne 0) { throw "Official build commit '$buildCommit' is not available in the GitHub checkout." }
+                  $releaseInfo = Assert-ReleaseBranchVersionChange -RepositoryPath $workerPath -BaseRef 'refs/remotes/origin/dev' -BranchRef "refs/remotes/origin/release/$version" -Version $version
+                  Write-Host "Validated only the POM version change from $($releaseInfo.BaseVersion) to $version."
+                  Write-Host "Validated $($packages[0].Name) from official build $($env:OFFICIAL_BUILD_RUN_ID) source commit $buildCommit."
+                displayName: 'Verify selected official build'
+                env:
+                  RELEASE_VERSION: ${{ parameters.version }}
+                  OFFICIAL_BUILD_RUN_ID: $(resources.pipeline.officialBuild.runID)
+                  OFFICIAL_BUILD_PROJECT_ID: $(resources.pipeline.officialBuild.projectID)
+                  OFFICIAL_BUILD_BRANCH: $(resources.pipeline.officialBuild.sourceBranch)
+                  OFFICIAL_BUILD_COMMIT: $(resources.pipeline.officialBuild.sourceCommit)
+                  PIPELINE_WORKSPACE: $(Pipeline.Workspace)
+                  SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+                  SYSTEM_COLLECTIONURI: $(System.CollectionUri)
+                  ARTIFACTS_ORGANIZATION: azfunc
+                  ARTIFACTS_FEED_PROJECT_ID: e6a70c92-4128-439f-8012-382fe78d6396
+                  ARTIFACTS_FEED_ID: eb652719-f36a-4e78-8541-e13a3cd655f9
+
+              - task: NuGetCommand@2
+                displayName: 'Publish Java Worker package'
+                condition: and(succeeded(), ne(variables['packageAlreadyPublished'], 'true'))
+                inputs:
+                  command: push
+                  packagesToPush: '$(Pipeline.Workspace)/officialBuild/drop/**/*.nupkg;!$(Pipeline.Workspace)/officialBuild/drop/**/*.symbols.nupkg'
+                  nuGetFeedType: internal
+                  publishVstsFeed: 'e6a70c92-4128-439f-8012-382fe78d6396/eb652719-f36a-4e78-8541-e13a3cd655f9'
+                  allowPackageConflicts: false
+
+              - pwsh: |
+                  Import-Module "$(Pipeline.Workspace)/s/worker/eng/ci/scripts/JavaWorkerRelease.psm1" -Force
+                  $workerRepository = 'Azure/azure-functions-java-worker'
+                  $workerPath = "$(Pipeline.Workspace)/s/worker"
+                  $version = $env:RELEASE_VERSION
+                  $commit = $env:OFFICIAL_BUILD_COMMIT
+                  git -C $workerPath fetch origin '+refs/heads/dev:refs/remotes/origin/dev'
+                  if ($LASTEXITCODE -ne 0) { throw 'Fetching dev before tagging failed.' }
+                  git -C $workerPath fetch origin "+refs/heads/release/$version:refs/remotes/origin/release/$version"
+                  if ($LASTEXITCODE -ne 0) { throw "Fetching release/$version before tagging failed." }
+                  $branchCommit = git -C $workerPath rev-parse "refs/remotes/origin/release/$version"
+                  if ($LASTEXITCODE -ne 0 -or $branchCommit -ne $commit) {
+                    throw "Release branch tip '$branchCommit' no longer matches official build commit '$commit'."
+                  }
+                  $releaseInfo = Assert-ReleaseBranchVersionChange -RepositoryPath $workerPath -BaseRef 'refs/remotes/origin/dev' -BranchRef "refs/remotes/origin/release/$version" -Version $version
+                  Write-Host "Revalidated only the POM version change from $($releaseInfo.BaseVersion) to $version."
+                  $auth = Get-GitHubAuthorization -RepositoryPath $workerPath -Repository $workerRepository
+                  $tag = New-GitHubTag -Authorization $auth -Repository $workerRepository -Version $version -Commit $commit
+                  Write-Host "Tag $version references $($tag.Commit). Created=$($tag.Created)"
+                  $release = New-GitHubDraftRelease -Authorization $auth -Repository $workerRepository -Version $version -Commit $commit
+                  Write-Host "Release: $($release.Url). Draft=$($release.Draft). Created=$($release.Created)"
+                displayName: 'Create version tag and draft GitHub release'
+                env:
+                  RELEASE_VERSION: ${{ parameters.version }}
+                  OFFICIAL_BUILD_COMMIT: $(resources.pipeline.officialBuild.sourceCommit)
+
+              - pwsh: |
+                  Import-Module "$(Pipeline.Workspace)/s/worker/eng/ci/scripts/JavaWorkerRelease.psm1" -Force
+                  $hostRepository = 'Azure/azure-functions-host'
+                  $hostPath = "$(Pipeline.Workspace)/s/host"
+                  $version = $env:RELEASE_VERSION
+                  if (-not (Test-ReleaseVersion -Version $version)) {
+                    throw "Release version '$version' must be a strict X.Y.Z version."
+                  }
+
+                  git -C $hostPath config user.name 'Azure Functions Release Pipeline'
+                  git -C $hostPath config user.email 'azfunc-release@noreply.github.com'
+                  git -C $hostPath fetch origin '+refs/heads/dev:refs/remotes/origin/dev'
+                  if ($LASTEXITCODE -ne 0) { throw 'Fetching Host dev failed.' }
+                  $branch = "java/$version"
+                  $remote = git -C $hostPath ls-remote --heads origin "refs/heads/$branch"
+                  if ($LASTEXITCODE -ne 0) { throw "Checking Host branch '$branch' failed." }
+
+                  if ($remote) {
+                    git -C $hostPath fetch origin "+refs/heads/$branch:refs/remotes/origin/$branch"
+                    if ($LASTEXITCODE -ne 0) { throw "Fetching Host branch '$branch' failed." }
+                    git -C $hostPath checkout -B $branch "refs/remotes/origin/$branch"
+                    if ($LASTEXITCODE -ne 0) { throw "Checking out Host branch '$branch' failed." }
+                    if ((Get-HostJavaWorkerVersion -RepositoryPath $hostPath) -ne $version) {
+                      throw "Existing Host branch '$branch' has a different Java Worker VersionOverride. It was not changed."
+                    }
+                  }
+                  else {
+                    git -C $hostPath checkout -b $branch refs/remotes/origin/dev
+                    if ($LASTEXITCODE -ne 0) { throw "Creating Host branch '$branch' failed." }
+                  }
+
+                  $currentHostVersion = Get-HostJavaWorkerVersion -RepositoryPath $hostPath -Ref 'refs/remotes/origin/dev'
+                  if (-not (Test-ReleaseVersion -Version $currentHostVersion)) {
+                    throw "Current Host Java Worker version '$currentHostVersion' is not a strict X.Y.Z version."
+                  }
+                  if ([version]::Parse($version) -lt [version]::Parse($currentHostVersion)) {
+                    throw "Release version '$version' is older than Host dev's Java Worker version '$currentHostVersion'."
+                  }
+
+                  $priorChanges = @(git -C $hostPath diff --name-only "refs/remotes/origin/dev...HEAD" | Where-Object { $_ })
+                  if (@($priorChanges | Where-Object { $_ -notin @('eng/build/Workers.Java.props', 'release_notes.md') }).Count -gt 0) {
+                    throw "Host branch '$branch' contains unrelated changes: $($priorChanges -join ', ')."
+                  }
+                  Update-HostJavaWorkerVersion -RepositoryPath $hostPath -Version $version
+                  git -C $hostPath add -- eng/build/Workers.Java.props release_notes.md
+                  if ($LASTEXITCODE -ne 0) { throw 'Staging Host Java version and release notes failed.' }
+                  $stagedChanges = @(git -C $hostPath diff --cached --name-only | Where-Object { $_ })
+                  if (@($stagedChanges | Where-Object { $_ -notin @('eng/build/Workers.Java.props', 'release_notes.md') }).Count -gt 0) {
+                    throw "Host update staged unrelated files: $($stagedChanges -join ', ')."
+                  }
+                  git -C $hostPath diff --cached --quiet
+                  $diffExitCode = $LASTEXITCODE
+                  if ($diffExitCode -eq 1) {
+                    git -C $hostPath commit -m "Update Java Worker Version to $version"
+                    if ($LASTEXITCODE -ne 0) { throw 'Committing Host Java version update failed.' }
+                  }
+                  elseif ($diffExitCode -ne 0) {
+                    throw 'Checking staged Host changes failed.'
+                  }
+
+                  $hostBranchInfo = Assert-HostJavaWorkerBranchChanges -RepositoryPath $hostPath -BaseRef 'refs/remotes/origin/dev' -BranchRef "refs/heads/$branch" -Version $version
+                  Write-Host "Validated Host branch changes from $($hostBranchInfo.BaseVersion) to $version."
+                  $branchChanges = @(git -C $hostPath diff --name-only "refs/remotes/origin/dev...HEAD" | Where-Object { $_ })
+                  if ($branchChanges.Count -eq 0) {
+                    Write-Host "Host dev already contains Java Worker $version and its release note. No Host PR is needed."
+                  }
+                  else {
+                    $hostCommit = git -C $hostPath rev-parse HEAD
+                    if ($LASTEXITCODE -ne 0) { throw "Resolving Host branch '$branch' failed." }
+                    git -C $hostPath push origin "HEAD:refs/heads/$branch"
+                    if ($LASTEXITCODE -ne 0) {
+                      throw "Pushing Host branch '$branch' failed. Rerun after checking whether another run created it."
+                    }
+                    $remoteHead = git -C $hostPath ls-remote --heads origin "refs/heads/$branch"
+                    if ($LASTEXITCODE -ne 0) { throw "Verifying pushed Host branch '$branch' failed." }
+                    $remoteCommit = if ($remoteHead) { ([string]$remoteHead -split '\s+')[0] } else { '' }
+                    if ($remoteCommit -ne $hostCommit) {
+                      throw "Host branch '$branch' moved from validated commit $hostCommit to $remoteCommit before PR creation."
+                    }
+                    $auth = Get-GitHubAuthorization -RepositoryPath $hostPath -Repository $hostRepository
+                    $pullRequest = New-GitHubPullRequest -Authorization $auth -Repository $hostRepository -Title "Update Java Worker Version to $version" -Head $branch -Base 'dev' -Body (Get-HostJavaWorkerPullRequestBody -Version $version)
+                    if ($pullRequest.HeadSha -ne $hostCommit) {
+                      if ($pullRequest.Created) {
+                        Close-GitHubPullRequest -Authorization $auth -Repository $hostRepository -Number $pullRequest.Number
+                      }
+                      throw "Host PR $($pullRequest.Url) head $($pullRequest.HeadSha) does not match the validated branch commit $hostCommit."
+                    }
+                    $remoteHead = git -C $hostPath ls-remote --heads origin "refs/heads/$branch"
+                    if ($LASTEXITCODE -ne 0) { throw "Rechecking Host branch '$branch' after PR creation failed." }
+                    $remoteCommit = if ($remoteHead) { ([string]$remoteHead -split '\s+')[0] } else { '' }
+                    if ($remoteCommit -ne $hostCommit) {
+                      if ($pullRequest.Created) {
+                        Close-GitHubPullRequest -Authorization $auth -Repository $hostRepository -Number $pullRequest.Number
+                      }
+                      throw "Host branch '$branch' moved from validated commit $hostCommit to $remoteCommit during PR creation."
+                    }
+                    if ($pullRequest.State -eq 'open' -and (-not $pullRequest.TitleMatches -or -not $pullRequest.BodyMatches)) {
+                      throw "Existing Host PR $($pullRequest.Url) differs from the current template. It was not overwritten; review it before rerunning."
+                    }
+                    Write-Host "Host dev PR: $($pullRequest.Url). State=$($pullRequest.State). Created=$($pullRequest.Created)"
+                  }
+                displayName: 'Open the Host dev update PR'
+                env:
+                  RELEASE_VERSION: ${{ parameters.version }}
+
+              - pwsh: |
+                  Import-Module "$(Pipeline.Workspace)/s/worker/eng/ci/scripts/JavaWorkerRelease.psm1" -Force
+                  $workerRepository = 'Azure/azure-functions-java-worker'
+                  $workerPath = "$(Pipeline.Workspace)/s/worker"
+                  $version = $env:RELEASE_VERSION
+                  $buildCommit = $env:OFFICIAL_BUILD_COMMIT
+                  git -C $workerPath fetch origin '+refs/heads/dev:refs/remotes/origin/dev'
+                  if ($LASTEXITCODE -ne 0) { throw 'Fetching dev before creating the merge-back PR failed.' }
+                  git -C $workerPath fetch origin "+refs/heads/release/$version:refs/remotes/origin/release/$version"
+                  if ($LASTEXITCODE -ne 0) { throw "Fetching release/$version before creating the merge-back PR failed." }
+                  $branchCommit = git -C $workerPath rev-parse "refs/remotes/origin/release/$version"
+                  if ($LASTEXITCODE -ne 0 -or $branchCommit -ne $buildCommit) {
+                    throw "Release branch tip '$branchCommit' no longer matches the official build commit '$buildCommit'."
+                  }
+                  $releaseInfo = Assert-ReleaseBranchVersionChange -RepositoryPath $workerPath -BaseRef 'refs/remotes/origin/dev' -BranchRef "refs/remotes/origin/release/$version" -Version $version
+                  Write-Host "Revalidated only the POM version change from $($releaseInfo.BaseVersion) to $version."
+                  $auth = Get-GitHubAuthorization -RepositoryPath $workerPath -Repository $workerRepository
+                  $pullRequest = New-GitHubPullRequest -Authorization $auth -Repository $workerRepository -Title "Merge release/$version back to dev" -Head "release/$version" -Base 'dev' -Body (Get-WorkerMergeBackPullRequestBody -Version $version)
+                  if ($pullRequest.HeadSha -ne $buildCommit) {
+                    if ($pullRequest.Created) {
+                      Close-GitHubPullRequest -Authorization $auth -Repository $workerRepository -Number $pullRequest.Number
+                    }
+                    throw "Worker merge-back PR $($pullRequest.Url) head $($pullRequest.HeadSha) does not match the official build commit $buildCommit."
+                  }
+                  $remoteHead = git -C $workerPath ls-remote --heads origin "refs/heads/release/$version"
+                  if ($LASTEXITCODE -ne 0) { throw "Rechecking release/$version after PR creation failed." }
+                  $remoteCommit = if ($remoteHead) { ([string]$remoteHead -split '\s+')[0] } else { '' }
+                  if ($remoteCommit -ne $buildCommit) {
+                    if ($pullRequest.Created) {
+                      Close-GitHubPullRequest -Authorization $auth -Repository $workerRepository -Number $pullRequest.Number
+                    }
+                    throw "Release branch release/$version moved from official build commit $buildCommit to $remoteCommit during PR creation."
+                  }
+                  if ($pullRequest.State -eq 'open' -and (-not $pullRequest.TitleMatches -or -not $pullRequest.BodyMatches)) {
+                    throw "Existing worker merge-back PR $($pullRequest.Url) differs from the current template. It was not overwritten; review it before rerunning."
+                  }
+                  Write-Host "Worker merge-back PR: $($pullRequest.Url). State=$($pullRequest.State). Created=$($pullRequest.Created)"
+                displayName: 'Open worker merge-back PR'
+                env:
+                  RELEASE_VERSION: ${{ parameters.version }}
+                  OFFICIAL_BUILD_COMMIT: $(resources.pipeline.officialBuild.sourceCommit)
