@@ -1,6 +1,9 @@
 # Azure Functions Test Kit
 
-Reusable test kit for testing Azure Functions workers in Docker containers.
+Reusable test kit for testing Azure Functions workers in Flex Consumption Docker containers.
+Java 8 and 25 use Noble images. Java 11, 17 and 21 use Bookworm images.
+The standalone controller defaults to Python 3.13 because Flex images are not
+available for Python 3.9.
 
 ## Features
 
@@ -93,19 +96,41 @@ The plugin is automatically activated via pytest's entry point mechanism.
 
 ```python
 import pytest
-from azure_functions_test_kit import LinuxConsumptionTestEnvironment
+import requests
+from azure_functions_test_kit import FlexConsumptionTestEnvironment
 
 @pytest.fixture
 def test_env():
     """Create a fresh test environment for each test"""
-    with LinuxConsumptionTestEnvironment(apps_to_upload=['MyApp']) as env:
+    with FlexConsumptionTestEnvironment(apps_to_upload=[]) as env:
         yield env
 
 def test_my_function(test_env):
-    # Test automatically gets retries and log capture
-    response = requests.get(f"{test_env.url}/api/MyFunction")
+    controller = test_env.functions_controller
+    controller.assign_container(
+        env={"AzureWebJobsStorage": test_env.docker_storage_connection_string},
+        package_path=test_env.apps_directory / "MyApp.zip",
+    )
+    assert controller.wait_for_functions_loaded()
+    response = controller.send_request(
+        requests.Request("GET", f"{test_env.url}/api/MyFunction"), post_assignment=True)
     assert response.status_code == 200
 ```
+
+Flex does not download the app package during local specialization. Build ZIP packages
+with `dockertests/build-apps.ps1` and pass their local paths to `assign_container`.
+The kit stages each ZIP into `/home/site/wwwroot` before assignment. ZIP read, write
+and execute permissions and relative symbolic links to entries in the ZIP are preserved.
+Unsafe paths, dangling links and cyclic links are rejected.
+Local staging is limited to automatically selected Flex images with the default Docker
+flags. It requires a fresh, unmounted app root and never replaces existing files.
+If staging fails, discard the test container and start a fresh one. Staging uses root
+Docker exec and standard tar, findutils and coreutils commands in the image.
+The previous `LinuxConsumptionTestEnvironment` name remains available as an alias for Flex.
+The default container settings use `LEGION_SERVICE_HOST=127.0.0.1` and `/tmp` as a
+local specialization context directory to start the Flex initialization path.
+External containers and custom images may instead manage remote packages themselves.
+The default container flags are for Flex images.
 
 ### Disabling Retries for Specific Tests
 

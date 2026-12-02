@@ -128,6 +128,7 @@ class AzuriteContainerController:
         
         if run_process.returncode != 0:
             raise RuntimeError(f"Failed to start Azurite container: {run_process.stderr.decode()}")
+        self._is_running = True
         
         # Wait for container to start
         time.sleep(2)

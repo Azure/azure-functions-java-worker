@@ -2,6 +2,7 @@
 import base64
 import json
 import subprocess
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -33,7 +34,21 @@ def docker_commands(monkeypatch):
             "env_files": env_files,
             "file_settings": [line for path in env_files for line in path.read_text().splitlines()],
         })
-        output = b"container-id" if args[1] == "run" else b"0.0.0.0:12345\n"
+        if args[1] == "run":
+            output = b"a" * 64
+        elif args[1] == "inspect":
+            output = b"[]"
+        elif args[1:2] == ["exec"]:
+            if "id" in args:
+                output = b"0\n"
+            elif "stat" in args:
+                output = b"1654:1654\n"
+            elif "readlink" in args:
+                output = b"/home/site/wwwroot\n"
+            else:
+                output = b""
+        else:
+            output = b"0.0.0.0:12345\n"
         return subprocess.CompletedProcess(args, 0, stdout=output, stderr=b"")
 
     monkeypatch.setattr(functions_container_controller.subprocess, "run", run)
@@ -172,10 +187,12 @@ def test_temporary_defaults_are_removed_on_docker_failure(monkeypatch, docker_co
 
 
 @pytest.mark.parametrize("source", [None, OVERRIDE_SOURCE, ""])
-def test_specialization_preserves_explicit_app_source(monkeypatch, docker_commands, source):
+def test_specialization_preserves_explicit_app_source(monkeypatch, docker_commands, tmp_path, source):
     monkeypatch.setenv(BUNDLE_SOURCE, CONFIGURED_SOURCE)
     monkeypatch.setenv("UNRELATED_PIPELINE_SECRET", "must-not-be-forwarded")
     controller = FunctionsContainerController(site_name="specialization")
+    monkeypatch.delenv("CUSTOM_IMAGE")
+    monkeypatch.setattr(controller, "_find_latest_mesh_image", lambda *_: "standard-flex-image")
     controller.spawn_container()
     requests = []
 
@@ -190,7 +207,10 @@ def test_specialization_preserves_explicit_app_source(monkeypatch, docker_comman
     if source is not None:
         app_settings[BUNDLE_SOURCE] = source
 
-    controller.assign_container(env=app_settings)
+    package = tmp_path / "app.zip"
+    with zipfile.ZipFile(package, "w") as archive:
+        archive.writestr("host.json", "{}")
+    controller.assign_container(env=app_settings, package_path=package)
 
     payload = json.loads(requests[-1].data)["encryptedContext"]
     iv, ciphertext, _ = (base64.b64decode(part) for part in payload.split("."))
