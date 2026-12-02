@@ -9,7 +9,7 @@ import pytest
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from azure_functions_test_kit import FunctionsContainerController, LinuxConsumptionTestEnvironment
+from azure_functions_test_kit import FunctionsContainerController, FlexConsumptionTestEnvironment
 from azure_functions_test_kit.controllers import functions_container_controller
 
 
@@ -73,7 +73,7 @@ def test_environment_start_forwards_only_configured_bundle_source(
     if source is not None:
         monkeypatch.setenv(BUNDLE_SOURCE, source)
     monkeypatch.setenv("UNRELATED_PIPELINE_SECRET", "must-not-be-forwarded")
-    environment = LinuxConsumptionTestEnvironment(use_azurite=False,
+    environment = FlexConsumptionTestEnvironment(use_azurite=False,
                                                  storage_connection_string="test-storage",
                                                  environment_id="bundle-source-test")
     for setup in ("_ensure_blob_container", "_generate_container_sas", "_upload_app_packages"):

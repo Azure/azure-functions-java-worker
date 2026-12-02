@@ -1,1 +1,1 @@
-from .consumption import FlexConsumptionTestEnvironment, LinuxConsumptionTestEnvironment
+from .consumption import FlexConsumptionTestEnvironment

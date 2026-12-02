@@ -373,6 +373,3 @@ class FlexConsumptionTestEnvironment:
     def __exit__(self, exc_type, exc_value, traceback):
         """Context manager exit."""
         self.stop()
-
-
-LinuxConsumptionTestEnvironment = FlexConsumptionTestEnvironment

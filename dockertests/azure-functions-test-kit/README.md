@@ -126,7 +126,6 @@ Local staging is limited to automatically selected Flex images with the default 
 flags. It requires a fresh, unmounted app root and never replaces existing files.
 If staging fails, discard the test container and start a fresh one. Staging uses root
 Docker exec and standard tar, findutils and coreutils commands in the image.
-The previous `LinuxConsumptionTestEnvironment` name remains available as an alias for Flex.
 The default container settings use `LEGION_SERVICE_HOST=127.0.0.1` and `/tmp` as a
 local specialization context directory to start the Flex initialization path.
 External containers and custom images may instead manage remote packages themselves.

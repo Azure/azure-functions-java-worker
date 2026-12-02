@@ -17,11 +17,10 @@ __version__ = "0.1.0"
 # Export main classes for easy import
 from .controllers.azurite_container_controller import AzuriteContainerController
 from .controllers.functions_container_controller import FunctionsContainerController
-from .environments.consumption import FlexConsumptionTestEnvironment, LinuxConsumptionTestEnvironment
+from .environments.consumption import FlexConsumptionTestEnvironment
 
 __all__ = [
     "AzuriteContainerController",
     "FunctionsContainerController",
-    "FlexConsumptionTestEnvironment",
-    "LinuxConsumptionTestEnvironment"
+    "FlexConsumptionTestEnvironment"
 ]
