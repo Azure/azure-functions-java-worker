@@ -649,6 +649,35 @@ function Close-GitHubPullRequest {
     }
 }
 
+function Get-GitHubReleaseByTag {
+    param(
+        [Parameter(Mandatory)] [string] $Authorization,
+        [Parameter(Mandatory)] [string] $Repository,
+        [Parameter(Mandatory)] [string] $Version
+    )
+
+    $match = $null
+    $page = 1
+    do {
+        $response = Invoke-GitHubApi -Authorization $Authorization -Method Get -Path "repos/$Repository/releases?per_page=100&page=$page"
+        if ($response.StatusCode -ne 200) {
+            throw "Listing releases in $Repository failed with HTTP $($response.StatusCode)."
+        }
+        $releases = @($response.Content | Where-Object { $null -ne $_ })
+        foreach ($release in $releases) {
+            if ($release.tag_name -ceq $Version) {
+                if ($null -ne $match) {
+                    throw "Multiple releases for tag $Version exist in $Repository."
+                }
+                $match = $release
+            }
+        }
+        $page++
+    } while ($releases.Count -eq 100)
+
+    return $match
+}
+
 function New-GitHubDraftRelease {
     [CmdletBinding()]
     param(
@@ -661,21 +690,17 @@ function New-GitHubDraftRelease {
     if (-not (Test-ReleaseVersion -Version $Version)) {
         throw "Release version '$Version' must be a strict X.Y.Z version."
     }
-    $path = "repos/$Repository/releases/tags/$Version"
-    $existing = Invoke-GitHubApi -Authorization $Authorization -Method Get -Path $path
-    if ($existing.StatusCode -eq 200) {
-        if (-not $existing.Content.draft) {
+    $existing = Get-GitHubReleaseByTag -Authorization $Authorization -Repository $Repository -Version $Version
+    if ($null -ne $existing) {
+        if (-not $existing.draft) {
             throw "Release $Version in $Repository already exists as a published release, not a draft."
         }
         return [pscustomobject]@{
-            Id      = $existing.Content.id
-            Url     = $existing.Content.html_url
-            Draft   = $existing.Content.draft
+            Id      = $existing.id
+            Url     = $existing.html_url
+            Draft   = $existing.draft
             Created = $false
         }
-    }
-    if ($existing.StatusCode -ne 404) {
-        throw "Reading release $Version in $Repository failed with HTTP $($existing.StatusCode)."
     }
 
     $created = Invoke-GitHubApi -Authorization $Authorization -Method Post -Path "repos/$Repository/releases" -Body @{
@@ -697,15 +722,15 @@ function New-GitHubDraftRelease {
         }
     }
     if ($created.StatusCode -eq 422) {
-        $existing = Invoke-GitHubApi -Authorization $Authorization -Method Get -Path $path
-        if ($existing.StatusCode -eq 200) {
-            if (-not $existing.Content.draft) {
+        $existing = Get-GitHubReleaseByTag -Authorization $Authorization -Repository $Repository -Version $Version
+        if ($null -ne $existing) {
+            if (-not $existing.draft) {
                 throw "Release $Version in $Repository already exists as a published release, not a draft."
             }
             return [pscustomobject]@{
-                Id      = $existing.Content.id
-                Url     = $existing.Content.html_url
-                Draft   = $existing.Content.draft
+                Id      = $existing.id
+                Url     = $existing.html_url
+                Draft   = $existing.draft
                 Created = $false
             }
         }

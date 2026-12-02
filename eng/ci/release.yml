@@ -215,17 +215,24 @@ extends:
         dependsOn: Preflight
         condition: and(succeeded(), eq('${{ parameters.action }}', 'publish'))
         jobs:
-          - job: Publish
-            displayName: 'Verify official build, publish package, and open PRs'
+          - job: PublishPackage
+            displayName: 'Verify official build and publish package'
+            templateContext:
+              outputParentDirectory: '$(Pipeline.Workspace)/officialBuild/drop'
+              outputs:
+                - output: nuget
+                  condition: and(succeeded(), ne(variables['packageAlreadyPublished'], 'true'))
+                  useDotNetTask: false
+                  packagesToPush: '$(Pipeline.Workspace)/officialBuild/drop/**/*.nupkg;!$(Pipeline.Workspace)/officialBuild/drop/**/*.symbols.nupkg'
+                  packageParentPath: '$(Pipeline.Workspace)/officialBuild/drop'
+                  publishVstsFeed: 'e6a70c92-4128-439f-8012-382fe78d6396/eb652719-f36a-4e78-8541-e13a3cd655f9'
+                  nuGetFeedType: internal
+                  allowPackageConflicts: false
             steps:
               - checkout: self
                 path: s/worker
                 fetchDepth: 0
                 fetchTags: true
-                persistCredentials: true
-              - checkout: host
-                path: s/host
-                fetchDepth: 0
                 persistCredentials: true
               - download: officialBuild
                 artifact: drop
@@ -273,7 +280,7 @@ extends:
                   $packageVersion = [uri]::EscapeDataString($version)
                   $packageUri = "https://pkgs.dev.azure.com/$($env:ARTIFACTS_ORGANIZATION)/$($env:ARTIFACTS_FEED_PROJECT_ID)/_apis/packaging/feeds/$($env:ARTIFACTS_FEED_ID)/nuget/packages/$packageName/versions/$packageVersion/content?api-version=7.1-preview.1"
                   try {
-                    $existingPackage = Invoke-WebRequest -Uri $packageUri -Method Get -Headers @{ Authorization = "Bearer $($env:SYSTEM_ACCESSTOKEN)" } -OutFile $existingPackagePath -SkipHttpErrorCheck
+                    $existingPackage = Invoke-WebRequest -Uri $packageUri -Method Get -Headers @{ Authorization = "Bearer $($env:SYSTEM_ACCESSTOKEN)" } -OutFile $existingPackagePath -PassThru -SkipHttpErrorCheck
                     if ($existingPackage.StatusCode -eq 200) {
                       $selectedHash = (Get-FileHash -LiteralPath $packages[0].FullName -Algorithm SHA256).Hash
                       $existingHash = (Get-FileHash -LiteralPath $existingPackagePath -Algorithm SHA256).Hash
@@ -323,16 +330,19 @@ extends:
                   ARTIFACTS_FEED_PROJECT_ID: e6a70c92-4128-439f-8012-382fe78d6396
                   ARTIFACTS_FEED_ID: eb652719-f36a-4e78-8541-e13a3cd655f9
 
-              - task: NuGetCommand@2
-                displayName: 'Publish Java Worker package'
-                condition: and(succeeded(), ne(variables['packageAlreadyPublished'], 'true'))
-                inputs:
-                  command: push
-                  packagesToPush: '$(Pipeline.Workspace)/officialBuild/drop/**/*.nupkg;!$(Pipeline.Workspace)/officialBuild/drop/**/*.symbols.nupkg'
-                  nuGetFeedType: internal
-                  publishVstsFeed: 'e6a70c92-4128-439f-8012-382fe78d6396/eb652719-f36a-4e78-8541-e13a3cd655f9'
-                  allowPackageConflicts: false
-
+          - job: Integrate
+            displayName: 'Create draft release and open PRs'
+            dependsOn: PublishPackage
+            steps:
+              - checkout: self
+                path: s/worker
+                fetchDepth: 0
+                fetchTags: true
+                persistCredentials: true
+              - checkout: host
+                path: s/host
+                fetchDepth: 0
+                persistCredentials: true
               - pwsh: |
                   Import-Module "$(Pipeline.Workspace)/s/worker/eng/ci/scripts/JavaWorkerRelease.psm1" -Force
                   $workerRepository = 'Azure/azure-functions-java-worker'
