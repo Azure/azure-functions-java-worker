@@ -28,6 +28,11 @@ extends:
       image: 1es-windows-2022
       os: windows
 
+    sdl:
+      sourceRepositoriesToScan:
+        exclude:
+          - repository: host
+
     stages:
       - stage: Preflight
         displayName: 'Verify GitHub access'
