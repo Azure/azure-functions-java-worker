@@ -1,0 +1,73 @@
+# Java worker release pipeline.
+#
+# GitHub access uses the shared `Azure` GitHub service connection, which issues
+# short-lived Azure Pipelines GitHub App installation tokens. No personal access
+# token or user identity is involved. Each checkout persists that token so later
+# steps can push and call the GitHub API without handling a secret.
+
+trigger: none
+pr: none
+
+resources:
+  repositories:
+    - repository: 1es
+      type: git
+      name: 1ESPipelineTemplates/1ESPipelineTemplates
+      ref: refs/tags/release
+    - repository: host
+      type: github
+      name: Azure/azure-functions-host
+      endpoint: Azure
+      ref: refs/heads/dev
+
+extends:
+  template: v1/1ES.Official.PipelineTemplate.yml@1es
+  parameters:
+    pool:
+      name: 1es-pool-azfunc
+      image: 1es-windows-2022
+      os: windows
+
+    stages:
+      - stage: Preflight
+        displayName: 'Verify GitHub access'
+        jobs:
+          - job: Preflight
+            displayName: 'Verify GitHub App permissions (no writes)'
+            steps:
+              - checkout: self
+                path: s/worker
+                persistCredentials: true
+              - checkout: host
+                path: s/host
+                persistCredentials: true
+
+              - pwsh: |
+                  Import-Module "$(Pipeline.Workspace)/s/worker/eng/ci/scripts/JavaWorkerRelease.psm1" -Force
+
+                  $worker = 'Azure/azure-functions-java-worker'
+                  $host_ = 'Azure/azure-functions-host'
+                  $workerPath = '$(Pipeline.Workspace)/s/worker'
+                  $hostPath = '$(Pipeline.Workspace)/s/host'
+                  $workerAuth = Get-GitHubAuthorization -RepositoryPath $workerPath -Repository $worker
+                  $hostAuth = Get-GitHubAuthorization -RepositoryPath $hostPath -Repository $host_
+
+                  $results = [System.Collections.Generic.List[object]]::new()
+                  function Add-Result([string] $check, [string] $outcome) {
+                    $results.Add([pscustomobject]@{ Check = $check; Result = $outcome })
+                  }
+
+                  Add-Result 'worker: git push (dry run)' (Test-GitPushAccess -RepositoryPath $workerPath -ProbeRef 'refs/heads/preflight/probe')
+                  Add-Result 'host: git push (dry run)' (Test-GitPushAccess -RepositoryPath $hostPath -ProbeRef 'refs/heads/java/preflight-probe')
+                  Add-Result 'worker: POST releases' (Test-GitHubWriteEndpoint -Authorization $workerAuth -Path "repos/$worker/releases")
+                  Add-Result 'worker: POST pulls' (Test-GitHubWriteEndpoint -Authorization $workerAuth -Path "repos/$worker/pulls")
+                  Add-Result 'host: POST pulls' (Test-GitHubWriteEndpoint -Authorization $hostAuth -Path "repos/$host_/pulls")
+                  Add-Result 'worker token: POST host pulls' (Test-GitHubWriteEndpoint -Authorization $workerAuth -Path "repos/$host_/pulls")
+
+                  $results | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
+
+                  Write-Host 'Worker rulesets as seen by the app:'
+                  Get-RulesetBypass -Authorization $workerAuth -Repository $worker | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
+                  Write-Host 'Host rulesets as seen by the app:'
+                  Get-RulesetBypass -Authorization $hostAuth -Repository $host_ | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
+                displayName: 'Probe GitHub permissions'
