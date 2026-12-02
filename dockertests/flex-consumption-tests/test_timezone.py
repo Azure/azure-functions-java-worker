@@ -13,7 +13,7 @@ from azure_functions_test_kit import FlexConsumptionTestEnvironment
 
 # Configuration
 APP_NAME = "TimezoneCheck"
-DEFAULT_TIMEZONES = {"Etc/UTC", "GMT"}
+DEFAULT_TIMEZONES = {"Etc/UTC", "GMT", "UTC"}
 
 
 @pytest.fixture
