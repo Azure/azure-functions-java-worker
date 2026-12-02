@@ -92,3 +92,21 @@ Import-Module (Join-Path $PSScriptRoot '..\JavaWorkerRelease.psm1') -Force
 
     Write-Host 'GitHub draft release tests passed.'
 }
+
+$pipelinePath = Join-Path (Join-Path (Join-Path $PSScriptRoot '..') '..') 'release.yml'
+$pipeline = [System.IO.File]::ReadAllText((Resolve-Path $pipelinePath))
+$refspecs = [regex]::Matches($pipeline, '(?<quote>["''])\+refs/heads/[^"''\r\n]*\$[^"''\r\n]*\k<quote>')
+if ($refspecs.Count -eq 0) {
+    throw 'No dynamic Git fetch refspecs were found in the release pipeline.'
+}
+$version = '2.19.999'
+$branch = 'java/2.19.999'
+foreach ($refspec in $refspecs) {
+    $actual = & ([scriptblock]::Create($refspec.Value))
+    $source = if ($refspec.Value -match '\$\{?branch\}?') { $branch } else { "release/$version" }
+    $expected = "+refs/heads/${source}:refs/remotes/origin/$source"
+    if ($actual -cne $expected) {
+        throw "Git fetch refspec '$actual' did not match '$expected'."
+    }
+}
+Write-Host 'Release pipeline Git refspec tests passed.'

@@ -157,7 +157,7 @@ extends:
                   if ($LASTEXITCODE -ne 0) { throw "Checking remote branch '$branch' failed." }
 
                   if ($remote) {
-                    git -C $workerPath fetch origin "+refs/heads/$branch:refs/remotes/origin/$branch"
+                    git -C $workerPath fetch origin "+refs/heads/${branch}:refs/remotes/origin/$branch"
                     if ($LASTEXITCODE -ne 0) { throw "Fetching existing branch '$branch' failed." }
                     git -C $workerPath checkout -B $branch "refs/remotes/origin/$branch"
                     if ($LASTEXITCODE -ne 0) { throw "Checking out existing branch '$branch' failed." }
@@ -304,7 +304,7 @@ extends:
                   }
                   git -C $workerPath fetch origin '+refs/heads/dev:refs/remotes/origin/dev'
                   if ($LASTEXITCODE -ne 0) { throw 'Fetching dev failed.' }
-                  git -C $workerPath fetch origin "+refs/heads/release/$version:refs/remotes/origin/release/$version"
+                  git -C $workerPath fetch origin "+refs/heads/release/${version}:refs/remotes/origin/release/$version"
                   if ($LASTEXITCODE -ne 0) { throw "Fetching release/$version failed." }
                   $branchCommit = git -C $workerPath rev-parse "refs/remotes/origin/release/$version"
                   if ($LASTEXITCODE -ne 0) { throw "Resolving release/$version failed." }
@@ -351,7 +351,7 @@ extends:
                   $commit = $env:OFFICIAL_BUILD_COMMIT
                   git -C $workerPath fetch origin '+refs/heads/dev:refs/remotes/origin/dev'
                   if ($LASTEXITCODE -ne 0) { throw 'Fetching dev before tagging failed.' }
-                  git -C $workerPath fetch origin "+refs/heads/release/$version:refs/remotes/origin/release/$version"
+                  git -C $workerPath fetch origin "+refs/heads/release/${version}:refs/remotes/origin/release/$version"
                   if ($LASTEXITCODE -ne 0) { throw "Fetching release/$version before tagging failed." }
                   $branchCommit = git -C $workerPath rev-parse "refs/remotes/origin/release/$version"
                   if ($LASTEXITCODE -ne 0 -or $branchCommit -ne $commit) {
@@ -387,7 +387,7 @@ extends:
                   if ($LASTEXITCODE -ne 0) { throw "Checking Host branch '$branch' failed." }
 
                   if ($remote) {
-                    git -C $hostPath fetch origin "+refs/heads/$branch:refs/remotes/origin/$branch"
+                    git -C $hostPath fetch origin "+refs/heads/${branch}:refs/remotes/origin/$branch"
                     if ($LASTEXITCODE -ne 0) { throw "Fetching Host branch '$branch' failed." }
                     git -C $hostPath checkout -B $branch "refs/remotes/origin/$branch"
                     if ($LASTEXITCODE -ne 0) { throw "Checking out Host branch '$branch' failed." }
@@ -482,7 +482,7 @@ extends:
                   $buildCommit = $env:OFFICIAL_BUILD_COMMIT
                   git -C $workerPath fetch origin '+refs/heads/dev:refs/remotes/origin/dev'
                   if ($LASTEXITCODE -ne 0) { throw 'Fetching dev before creating the merge-back PR failed.' }
-                  git -C $workerPath fetch origin "+refs/heads/release/$version:refs/remotes/origin/release/$version"
+                  git -C $workerPath fetch origin "+refs/heads/release/${version}:refs/remotes/origin/release/$version"
                   if ($LASTEXITCODE -ne 0) { throw "Fetching release/$version before creating the merge-back PR failed." }
                   $branchCommit = git -C $workerPath rev-parse "refs/remotes/origin/release/$version"
                   if ($LASTEXITCODE -ne 0 -or $branchCommit -ne $buildCommit) {
