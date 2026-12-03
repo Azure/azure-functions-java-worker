@@ -690,65 +690,110 @@ function Get-GitHubReleaseByTag {
     return $match
 }
 
+function Assert-GitHubPreviousRelease {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [string] $Authorization,
+        [Parameter(Mandatory)] [string] $Repository,
+        [Parameter(Mandatory)] [string] $Version,
+        [Parameter(Mandatory)] [string] $PreviousTag
+    )
+
+    if (-not (Test-ReleaseVersion -Version $Version)) {
+        throw "Release version '$Version' must be a strict X.Y.Z version."
+    }
+    if (-not (Test-ReleaseVersion -Version $PreviousTag) -or
+        [version]::Parse($PreviousTag) -ge [version]::Parse($Version)) {
+        throw "The previous tag '$PreviousTag' must be a strict X.Y.Z version lower than $Version."
+    }
+    $previous = Invoke-GitHubApi -Authorization $Authorization -Method Get -Path "repos/$Repository/releases/tags/$PreviousTag"
+    if ($previous.StatusCode -ne 200) {
+        throw "Reading previous release '$PreviousTag' in $Repository failed with HTTP $($previous.StatusCode)."
+    }
+    if ($previous.Content.tag_name -cne $PreviousTag -or $previous.Content.draft -or $previous.Content.prerelease) {
+        throw "The previous release '$PreviousTag' in $Repository must be a published stable release."
+    }
+}
+
+function Get-GitHubReleaseNotes {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [string] $Authorization,
+        [Parameter(Mandatory)] [string] $Repository,
+        [Parameter(Mandatory)] [string] $Version,
+        [Parameter(Mandatory)] [string] $Commit,
+        [Parameter(Mandatory)] [string] $PreviousTag
+    )
+
+    $notes = Invoke-GitHubApi -Authorization $Authorization -Method Post -Path "repos/$Repository/releases/generate-notes" -Body @{
+        tag_name          = $Version
+        target_commitish  = $Commit
+        previous_tag_name = $PreviousTag
+    }
+    if ($notes.StatusCode -ne 200) {
+        throw "Generating release notes for $Version in $Repository failed with HTTP $($notes.StatusCode)."
+    }
+    $body = [string]$notes.Content.body
+    $comparisonUrl = "https://github.com/$Repository/compare/$PreviousTag...$Version"
+    if (-not $body.Contains($comparisonUrl)) {
+        throw "Generated notes for $Version do not contain the expected comparison '$comparisonUrl'."
+    }
+    return $body
+}
+
 function New-GitHubDraftRelease {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)] [string] $Authorization,
         [Parameter(Mandatory)] [string] $Repository,
         [Parameter(Mandatory)] [string] $Version,
-        [Parameter(Mandatory)] [string] $Commit
+        [Parameter(Mandatory)] [string] $Commit,
+        [Parameter(Mandatory)] [string] $PreviousTag,
+        [string] $ReleaseHighlights = ''
     )
 
-    if (-not (Test-ReleaseVersion -Version $Version)) {
-        throw "Release version '$Version' must be a strict X.Y.Z version."
-    }
+    Assert-GitHubPreviousRelease -Authorization $Authorization -Repository $Repository -Version $Version -PreviousTag $PreviousTag
+    $comparisonUrl = "https://github.com/$Repository/compare/$PreviousTag...$Version"
     $existing = Get-GitHubReleaseByTag -Authorization $Authorization -Repository $Repository -Version $Version
-    if ($null -ne $existing) {
-        if (-not $existing.draft) {
-            throw "Release $Version in $Repository already exists as a published release, not a draft."
+    $wasCreated = $false
+    if ($null -eq $existing) {
+        $body = Get-GitHubReleaseNotes -Authorization $Authorization -Repository $Repository -Version $Version -Commit $Commit -PreviousTag $PreviousTag
+        if (-not [string]::IsNullOrWhiteSpace($ReleaseHighlights)) {
+            $body = "## Highlights`n$($ReleaseHighlights.Trim())`n`n$body"
         }
-        return [pscustomobject]@{
-            Id      = $existing.id
-            Url     = $existing.html_url
-            Draft   = $existing.draft
-            Created = $false
+        $created = Invoke-GitHubApi -Authorization $Authorization -Method Post -Path "repos/$Repository/releases" -Body @{
+            tag_name         = $Version
+            target_commitish = $Commit
+            name             = $Version
+            draft            = $true
+            body             = $body
         }
-    }
-
-    $created = Invoke-GitHubApi -Authorization $Authorization -Method Post -Path "repos/$Repository/releases" -Body @{
-        tag_name              = $Version
-        target_commitish      = $Commit
-        name                  = $Version
-        draft                 = $true
-        generate_release_notes = $true
-    }
-    if ($created.StatusCode -eq 201) {
-        if (-not $created.Content.draft) {
-            throw "Creating draft release $Version in $Repository returned a non-draft release."
+        if ($created.StatusCode -eq 201) {
+            $existing = $created.Content
+            $wasCreated = $true
         }
-        return [pscustomobject]@{
-            Id      = $created.Content.id
-            Url     = $created.Content.html_url
-            Draft   = $created.Content.draft
-            Created = $true
+        elseif ($created.StatusCode -eq 422) {
+            $existing = Get-GitHubReleaseByTag -Authorization $Authorization -Repository $Repository -Version $Version
+        }
+        if ($null -eq $existing) {
+            throw "Creating draft release $Version in $Repository failed with HTTP $($created.StatusCode): $($created.Content.message)"
         }
     }
-    if ($created.StatusCode -eq 422) {
-        $existing = Get-GitHubReleaseByTag -Authorization $Authorization -Repository $Repository -Version $Version
-        if ($null -ne $existing) {
-            if (-not $existing.draft) {
-                throw "Release $Version in $Repository already exists as a published release, not a draft."
-            }
-            return [pscustomobject]@{
-                Id      = $existing.id
-                Url     = $existing.html_url
-                Draft   = $existing.draft
-                Created = $false
-            }
-        }
+    if (-not $existing.draft) {
+        throw "Release $Version in $Repository already exists as a published release, not a draft."
     }
-
-    throw "Creating draft release $Version in $Repository failed with HTTP $($created.StatusCode): $($created.Content.message)"
+    if (-not ([string]$existing.body).Contains($comparisonUrl)) {
+        throw "Draft release $Version does not contain the expected comparison '$comparisonUrl'. Review its notes before retrying."
+    }
+    if (-not $wasCreated -and -not [string]::IsNullOrWhiteSpace($ReleaseHighlights)) {
+        Write-Warning "Reusing draft release $Version without changing its notes. The releaseHighlights from this run were not applied."
+    }
+    return [pscustomobject]@{
+        Id      = $existing.id
+        Url     = $existing.html_url
+        Draft   = $existing.draft
+        Created = $wasCreated
+    }
 }
 
-Export-ModuleMember -Function Get-GitHubAuthorization, Invoke-GitHubApi, Test-GitPushAccess, Test-GitHubWriteEndpoint, Get-RulesetBypass, Test-ReleaseVersion, Get-WorkerPomVersion, Assert-ReleaseBranchVersionChange, Get-HostJavaWorkerVersion, Assert-HostJavaWorkerBranchChanges, Set-WorkerPomVersion, Update-HostJavaWorkerVersion, Get-NuGetPackageMetadata, Get-HostJavaWorkerPullRequestBody, Get-WorkerMergeBackPullRequestBody, New-GitHubTag, New-GitHubPullRequest, Close-GitHubPullRequest, New-GitHubDraftRelease
+Export-ModuleMember -Function Get-GitHubAuthorization, Invoke-GitHubApi, Test-GitPushAccess, Test-GitHubWriteEndpoint, Get-RulesetBypass, Test-ReleaseVersion, Get-WorkerPomVersion, Assert-ReleaseBranchVersionChange, Get-HostJavaWorkerVersion, Assert-HostJavaWorkerBranchChanges, Set-WorkerPomVersion, Update-HostJavaWorkerVersion, Get-NuGetPackageMetadata, Get-HostJavaWorkerPullRequestBody, Get-WorkerMergeBackPullRequestBody, New-GitHubTag, New-GitHubPullRequest, Close-GitHubPullRequest, Assert-GitHubPreviousRelease, Get-GitHubReleaseNotes, New-GitHubDraftRelease

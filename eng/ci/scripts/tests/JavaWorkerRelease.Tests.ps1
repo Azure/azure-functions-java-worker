@@ -1,13 +1,19 @@
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot '..\JavaWorkerRelease.psm1') -Force
 
+$pipelinePath = Join-Path (Join-Path (Join-Path $PSScriptRoot '..') '..') 'release.yml'
+$pipeline = [System.IO.File]::ReadAllText((Resolve-Path $pipelinePath))
 & (Get-Module JavaWorkerRelease) {
+    param([string] $Pipeline)
+
     $script:responses = [System.Collections.Generic.Queue[object]]::new()
     $script:requests = [System.Collections.Generic.List[string]]::new()
+    $script:requestBodies = [System.Collections.Generic.List[object]]::new()
 
     function Invoke-GitHubApi {
         param($Authorization, $Method, $Path, $Body)
         $script:requests.Add("$Method $Path")
+        $script:requestBodies.Add($Body)
         if ($script:responses.Count -eq 0) {
             throw "Unexpected GitHub request: $Method $Path"
         }
@@ -18,6 +24,7 @@ Import-Module (Join-Path $PSScriptRoot '..\JavaWorkerRelease.psm1') -Force
         param([object[]] $Responses)
         $script:responses.Clear()
         $script:requests.Clear()
+        $script:requestBodies.Clear()
         foreach ($response in $Responses) {
             $script:responses.Enqueue($response)
         }
@@ -45,56 +52,176 @@ Import-Module (Join-Path $PSScriptRoot '..\JavaWorkerRelease.psm1') -Force
         Repository = 'Azure/example'
         Version = '1.2.3'
         Commit = '0123456789012345678901234567890123456789'
+        PreviousTag = '1.2.2'
     }
-    $draft = [pscustomobject]@{ tag_name = '1.2.3'; draft = $true; id = 1; html_url = 'https://example.test/draft' }
+    $previous = [pscustomobject]@{
+        StatusCode = 200
+        Content = [pscustomobject]@{ tag_name = '1.2.2'; draft = $false; prerelease = $false }
+    }
+    $notes = "## What's Changed`n* A runtime fix (#123)`n`n**Full Changelog**: https://github.com/Azure/example/compare/1.2.2...1.2.3"
+    $generated = [pscustomobject]@{ StatusCode = 200; Content = [pscustomobject]@{ body = $notes } }
+    $draft = [pscustomobject]@{
+        tag_name = '1.2.3'; draft = $true; id = 1; html_url = 'https://example.test/draft'; body = $notes
+    }
     $published = [pscustomobject]@{ tag_name = '1.2.3'; draft = $false; id = 2; html_url = 'https://example.test/release' }
     $firstPage = @(1..100 | ForEach-Object {
         [pscustomobject]@{ tag_name = "other-$_"; draft = $false }
     })
 
     Set-Responses @(
+        $previous
         [pscustomobject]@{ StatusCode = 200; Content = $firstPage }
         [pscustomobject]@{ StatusCode = 200; Content = @($draft) }
     )
     $result = New-GitHubDraftRelease @releaseArgs
     if ($result.Created -or -not $result.Draft -or $result.Id -ne 1 -or
-        $script:requests.Count -ne 2 -or $script:requests[1] -notlike '*page=2') {
+        $script:requests.Count -ne 3 -or $script:requests[2] -notlike '*page=2') {
         throw 'An existing draft on a later page was not reused.'
     }
 
-    Set-Responses @([pscustomobject]@{ StatusCode = 200; Content = @($published) })
+    Set-Responses @($previous, [pscustomobject]@{ StatusCode = 200; Content = @($published) })
     Assert-Throws { New-GitHubDraftRelease @releaseArgs } 'published release'
 
     Set-Responses @(
+        $previous
         [pscustomobject]@{ StatusCode = 200; Content = @() }
+        $generated
         [pscustomobject]@{ StatusCode = 201; Content = $draft }
     )
-    $result = New-GitHubDraftRelease @releaseArgs
-    if (-not $result.Created -or -not $result.Draft -or $script:requests.Count -ne 2) {
+    $highlight = '- Fix concurrent invocation binding metadata. (#123)'
+    $result = New-GitHubDraftRelease @releaseArgs -ReleaseHighlights $highlight
+    if (-not $result.Created -or -not $result.Draft -or $script:requests.Count -ne 4) {
         throw 'A missing draft was not created.'
+    }
+    if ($script:requests[0] -cne 'Get repos/Azure/example/releases/tags/1.2.2' -or
+        $script:requests[2] -cne 'Post repos/Azure/example/releases/generate-notes' -or
+        $script:requestBodies[2].previous_tag_name -cne '1.2.2' -or
+        $script:requestBodies[2].target_commitish -cne $releaseArgs.Commit -or
+        $script:requestBodies[2].tag_name -cne '1.2.3' -or
+        $script:requestBodies[3].body -cne "## Highlights`n$highlight`n`n$notes" -or
+        $script:requestBodies[3].ContainsKey('generate_release_notes')) {
+        throw 'Draft notes did not preserve the explicit baseline, build commit, highlights, and generated changes.'
     }
 
     Set-Responses @(
+        $previous
         [pscustomobject]@{ StatusCode = 200; Content = @() }
+        $generated
+        [pscustomobject]@{ StatusCode = 201; Content = $draft }
+    )
+    $null = New-GitHubDraftRelease @releaseArgs
+    if ($script:requestBodies[3].body -cne $notes) {
+        throw 'Generated notes were changed when no highlights were supplied.'
+    }
+
+    Set-Responses @(
+        $previous
+        [pscustomobject]@{ StatusCode = 200; Content = @() }
+        $generated
         [pscustomobject]@{ StatusCode = 422; Content = [pscustomobject]@{ message = 'conflict' } }
         [pscustomobject]@{ StatusCode = 200; Content = @($draft) }
     )
     $result = New-GitHubDraftRelease @releaseArgs
-    if ($result.Created -or $result.Id -ne 1 -or $script:requests.Count -ne 3) {
+    if ($result.Created -or $result.Id -ne 1 -or $script:requests.Count -ne 5) {
         throw 'A draft created by a concurrent request was not reused.'
     }
 
-    Set-Responses @([pscustomobject]@{ StatusCode = 403; Content = $null })
+    Set-Responses @($previous, [pscustomobject]@{ StatusCode = 403; Content = $null })
     Assert-Throws { New-GitHubDraftRelease @releaseArgs } 'Listing releases'
 
-    Set-Responses @([pscustomobject]@{ StatusCode = 200; Content = @($draft, $draft) })
+    Set-Responses @($previous, [pscustomobject]@{ StatusCode = 200; Content = @($draft, $draft) })
     Assert-Throws { New-GitHubDraftRelease @releaseArgs } 'Multiple releases'
 
-    Write-Host 'GitHub draft release tests passed.'
-}
+    foreach ($invalidTag in @('1.2.3', '1.2.4', '2.19.999', 'not-a-version')) {
+        Set-Responses @()
+        $invalidArgs = $releaseArgs.Clone()
+        $invalidArgs.PreviousTag = $invalidTag
+        Assert-Throws { New-GitHubDraftRelease @invalidArgs } 'previous tag'
+        if ($script:requests.Count -ne 0) { throw 'An invalid baseline reached GitHub.' }
+    }
+    foreach ($previousResponse in @(
+        [pscustomobject]@{ StatusCode = 404; Content = $null }
+        [pscustomobject]@{ StatusCode = 200; Content = [pscustomobject]@{ tag_name = '1.2.2'; draft = $true; prerelease = $false } }
+        [pscustomobject]@{ StatusCode = 200; Content = [pscustomobject]@{ tag_name = '1.2.2'; draft = $false; prerelease = $true } }
+    )) {
+        Set-Responses @($previousResponse)
+        Assert-Throws { New-GitHubDraftRelease @releaseArgs } 'previous release'
+        if ($script:requests.Count -ne 1) { throw 'An unpublished baseline allowed further release requests.' }
+    }
+    Set-Responses @(
+        $previous
+        [pscustomobject]@{ StatusCode = 200; Content = @() }
+        [pscustomobject]@{ StatusCode = 403; Content = $null }
+    )
+    Assert-Throws { New-GitHubDraftRelease @releaseArgs } 'Generating release notes'
+    if ($script:requests.Count -ne 3) { throw 'A release was created after note generation failed.' }
 
-$pipelinePath = Join-Path (Join-Path (Join-Path $PSScriptRoot '..') '..') 'release.yml'
-$pipeline = [System.IO.File]::ReadAllText((Resolve-Path $pipelinePath))
+    $wrongBaseline = [pscustomobject]@{
+        tag_name = '1.2.3'; draft = $true; id = 3; html_url = 'https://example.test/wrong'
+        body = $notes.Replace('1.2.2...', '1.2.1...')
+    }
+    Set-Responses @($previous, [pscustomobject]@{ StatusCode = 200; Content = @($wrongBaseline) })
+    Assert-Throws { New-GitHubDraftRelease @releaseArgs } 'expected comparison'
+    Set-Responses @(
+        $previous
+        [pscustomobject]@{ StatusCode = 200; Content = @() }
+        [pscustomobject]@{ StatusCode = 200; Content = [pscustomobject]@{ body = '' } }
+    )
+    Assert-Throws { New-GitHubDraftRelease @releaseArgs } 'expected comparison'
+
+    $preflight = [regex]::Match($Pipeline, '(?ms)- pwsh: \|\r?\n(?<body>.*?)(?=^                displayName:)').Groups['body'].Value
+    $tokens = $null
+    $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseInput($preflight, [ref]$tokens, [ref]$errors)
+    if ($errors.Count -ne 0) { throw ($errors | Out-String) }
+    $preview = $ast.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.IfStatementAst] -and
+        $node.Clauses[0].Item1.Extent.Text -like '*$env:ACTION*' -and
+        $node.Clauses[0].Item1.Extent.Text -like '*$env:PREVIOUS_TAG*'
+    }, $true)
+    if ($null -eq $preview -or $preflight.IndexOf('Test-GitPushAccess') -lt $preview.Extent.EndOffset) {
+        throw 'Release note preview must run in preflight before write permission probes.'
+    }
+    $previewScript = [scriptblock]::Create($preview.Extent.Text)
+    $savedAction = $env:ACTION
+    $savedPreviousTag = $env:PREVIOUS_TAG
+    $savedCommit = $env:OFFICIAL_BUILD_COMMIT
+    try {
+        $workerAuth = $releaseArgs.Authorization
+        $worker = $releaseArgs.Repository
+        $version = $releaseArgs.Version
+        $env:PREVIOUS_TAG = '1.2.2'
+        $env:OFFICIAL_BUILD_COMMIT = $releaseArgs.Commit
+        foreach ($action in @('prepare', 'publish')) {
+            $env:ACTION = $action
+            Set-Responses @($previous, $generated)
+            & $previewScript
+            $expectedTarget = if ($action -eq 'publish') { $releaseArgs.Commit } else { 'dev' }
+            if ($script:requests.Count -ne 2 -or
+                $script:requests[1] -cne 'Post repos/Azure/example/releases/generate-notes' -or
+                $script:requestBodies[1].target_commitish -cne $expectedTarget -or
+                $script:requestBodies[1].previous_tag_name -cne '1.2.2') {
+                throw "The $action preflight did not preview the correct comparison without creating a release."
+            }
+        }
+        $env:PREVIOUS_TAG = ''
+        $env:ACTION = 'publish'
+        Set-Responses @()
+        Assert-Throws { & $previewScript } 'explicit previousTag'
+        $env:ACTION = 'preflight'
+        & $previewScript
+        if ($script:requests.Count -ne 0) { throw 'Preflight without release inputs generated notes.' }
+    }
+    finally {
+        $env:ACTION = $savedAction
+        $env:PREVIOUS_TAG = $savedPreviousTag
+        $env:OFFICIAL_BUILD_COMMIT = $savedCommit
+    }
+
+    Write-Host 'GitHub draft release tests passed.'
+} $pipeline
+
 $refspecs = [regex]::Matches($pipeline, '(?<quote>["''])\+refs/heads/[^"''\r\n]*\$[^"''\r\n]*\k<quote>')
 if ($refspecs.Count -eq 0) {
     throw 'No dynamic Git fetch refspecs were found in the release pipeline.'

@@ -2,9 +2,14 @@
 #
 # Queue with action=prepare and a new X.Y.Z version to create release/X.Y.Z,
 # then wait for java-worker.official to pass on that branch. Queue again with
-# action=publish, the same version, and that successful official build selected
-# under Resources. Publish creates the package, version tag, and a draft GitHub
-# release, then opens the Host dev PR and the worker merge-back PR.
+# action=publish, the same version, the previous published stable tag, and that
+# successful official build selected under Resources. Optional releaseHighlights
+# precede the changes generated from previousTag to the selected build commit.
+# Publish creates the package, version tag, and a draft GitHub release, then opens
+# the Host dev PR and the worker merge-back PR.
+# Supplying version and previousTag also previews notes during preflight/prepare.
+# Do not edit the draft until integration completes. Retries preserve its notes
+# and require the selected previousTag comparison link to remain present.
 #
 # GitHub access uses the shared Azure GitHub App installation token. No personal
 # access token or user identity is involved. Host integration opens one PR to
@@ -24,6 +29,14 @@ parameters:
       - publish
   - name: version
     displayName: 'Release version (X.Y.Z)'
+    type: string
+    default: ''
+  - name: previousTag
+    displayName: 'Previous published stable tag (required for publish)'
+    type: string
+    default: ''
+  - name: releaseHighlights
+    displayName: 'Release highlights (optional Markdown)'
     type: string
     default: ''
 
@@ -87,6 +100,15 @@ extends:
 
                   $workerAuth = Get-GitHubAuthorization -RepositoryPath $workerPath -Repository $worker
                   $hostAuth = Get-GitHubAuthorization -RepositoryPath $hostPath -Repository $hostRepository
+                  if ($env:ACTION -eq 'publish' -or -not [string]::IsNullOrWhiteSpace($env:PREVIOUS_TAG)) {
+                    if ([string]::IsNullOrWhiteSpace($env:PREVIOUS_TAG)) {
+                      throw 'Publishing requires an explicit previousTag for release notes.'
+                    }
+                    Assert-GitHubPreviousRelease -Authorization $workerAuth -Repository $worker -Version $version -PreviousTag $env:PREVIOUS_TAG
+                    $notesTarget = if ($env:ACTION -eq 'publish') { $env:OFFICIAL_BUILD_COMMIT } else { 'dev' }
+                    $notes = Get-GitHubReleaseNotes -Authorization $workerAuth -Repository $worker -Version $version -Commit $notesTarget -PreviousTag $env:PREVIOUS_TAG
+                    Write-Host "Previewed release notes from $($env:PREVIOUS_TAG) to $version at $notesTarget ($($notes.Length) characters)."
+                  }
                   $workerPush = Test-GitPushAccess -RepositoryPath $workerPath -ProbeRef 'refs/heads/preflight/probe'
                   $hostPush = Test-GitPushAccess -RepositoryPath $hostPath -ProbeRef 'refs/heads/java/preflight-probe'
                   $workerReleasePost = Test-GitHubWriteEndpoint -Authorization $workerAuth -Path "repos/$worker/releases"
@@ -124,6 +146,8 @@ extends:
                 env:
                   ACTION: ${{ parameters.action }}
                   RELEASE_VERSION: ${{ parameters.version }}
+                  PREVIOUS_TAG: ${{ parameters.previousTag }}
+                  OFFICIAL_BUILD_COMMIT: $(resources.pipeline.officialBuild.sourceCommit)
 
       - stage: PrepareRelease
         displayName: 'Prepare release branch'
@@ -362,12 +386,14 @@ extends:
                   $auth = Get-GitHubAuthorization -RepositoryPath $workerPath -Repository $workerRepository
                   $tag = New-GitHubTag -Authorization $auth -Repository $workerRepository -Version $version -Commit $commit
                   Write-Host "Tag $version references $($tag.Commit). Created=$($tag.Created)"
-                  $release = New-GitHubDraftRelease -Authorization $auth -Repository $workerRepository -Version $version -Commit $commit
+                  $release = New-GitHubDraftRelease -Authorization $auth -Repository $workerRepository -Version $version -Commit $commit -PreviousTag $env:PREVIOUS_TAG -ReleaseHighlights $env:RELEASE_HIGHLIGHTS
                   Write-Host "Release: $($release.Url). Draft=$($release.Draft). Created=$($release.Created)"
                 displayName: 'Create version tag and draft GitHub release'
                 env:
                   RELEASE_VERSION: ${{ parameters.version }}
                   OFFICIAL_BUILD_COMMIT: $(resources.pipeline.officialBuild.sourceCommit)
+                  PREVIOUS_TAG: ${{ parameters.previousTag }}
+                  RELEASE_HIGHLIGHTS: ${{ parameters.releaseHighlights }}
 
               - pwsh: |
                   Import-Module "$(Pipeline.Workspace)/s/worker/eng/ci/scripts/JavaWorkerRelease.psm1" -Force
