@@ -305,6 +305,127 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Committing unrelated Host fixture change failed.' }
         Assert-HostNotesRejected -Repository $repository
     }
+
+    & {
+        param([string] $FixtureRoot, [string] $Pipeline)
+
+        function Invoke-FixtureGit {
+            param([string] $Repository, [string[]] $GitArgs)
+            $output = git -C $Repository @GitArgs
+            if ($LASTEXITCODE -ne 0) { throw "Fixture Git command failed: $($GitArgs -join ' ')" }
+            return $output
+        }
+        function Assert-RefreshRejected {
+            param([string] $Message)
+            $before = Invoke-FixtureGit $workerPath @('rev-parse', 'HEAD')
+            $caught = $false
+            try { & $refreshScript }
+            catch {
+                if ($_.Exception.Message -notlike "*$Message*") { throw }
+                $caught = $true
+            }
+            if (-not $caught) { throw "Expected refresh to reject '$Message'." }
+            if ((Invoke-FixtureGit $workerPath @('rev-parse', 'HEAD')) -ne $before) {
+                throw 'A rejected refresh changed the release branch.'
+            }
+        }
+        function Invoke-RestMethod {
+            param($Uri, $Headers, [switch] $SkipHttpErrorCheck, [string] $StatusCodeVariable)
+            Set-Variable -Name $StatusCodeVariable -Value $fixtureStatus -Scope 1
+            return [pscustomobject]@{
+                value = @([pscustomobject]@{
+                    name = 'Microsoft.Azure.Functions.JavaWorker'
+                    versions = @($fixtureVersions)
+                })
+            }
+        }
+
+        $prepare = [regex]::Matches($Pipeline, '(?ms)- pwsh: \|\r?\n(?<body>.*?)(?=^                displayName:)')[1].Groups['body'].Value
+        $tokens = $null
+        $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseInput($prepare, [ref]$tokens, [ref]$errors)
+        if ($errors.Count -ne 0) { throw ($errors | Out-String) }
+        $refresh = $ast.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.IfStatementAst] -and
+            $node.Clauses[0].Item1.Extent.Text -like '*REFRESH_RELEASE_BRANCH*'
+        }, $true)
+        if ($null -eq $refresh) { throw 'No existing-branch refresh implementation found.' }
+        $refreshScript = [scriptblock]::Create($refresh.Extent.Text)
+
+        $root = Join-Path $FixtureRoot ([guid]::NewGuid().ToString())
+        $workerPath = Join-Path $root 'worker'
+        $remotePath = Join-Path $root 'remote.git'
+        New-Item -ItemType Directory -Path $workerPath, $remotePath -Force | Out-Null
+        Invoke-FixtureGit $remotePath @('init', '--bare', '--quiet')
+        Invoke-FixtureGit $workerPath @('init', '--quiet')
+        Invoke-FixtureGit $workerPath @('config', 'user.name', 'Release test')
+        Invoke-FixtureGit $workerPath @('config', 'user.email', 'release-test@example.test')
+        Invoke-FixtureGit $workerPath @('config', 'core.autocrlf', 'false')
+        Invoke-FixtureGit $workerPath @('checkout', '-b', 'dev', '--quiet')
+        $pomPath = Join-Path $workerPath 'pom.xml'
+        $pom = "<project>`n  <artifactId>azure-functions-java-worker</artifactId>`n  <version>2.19.5</version>`n" + ("`n" * 10) +
+            "  <properties><guava.version>33.5.0-android</guava.version></properties>`n</project>`n"
+        [System.IO.File]::WriteAllText($pomPath, $pom)
+        Invoke-FixtureGit $workerPath @('add', 'pom.xml')
+        Invoke-FixtureGit $workerPath @('commit', '-m', 'base', '--quiet')
+        Invoke-FixtureGit $workerPath @('remote', 'add', 'origin', $remotePath)
+        Invoke-FixtureGit $workerPath @('push', '--quiet', 'origin', 'dev')
+        $branch = 'release/2.19.6'
+        $version = '2.19.6'
+        Invoke-FixtureGit $workerPath @('checkout', '-b', $branch, '--quiet')
+        Set-WorkerPomVersion -RepositoryPath $workerPath -Version $version
+        Invoke-FixtureGit $workerPath @('commit', '-am', 'release version', '--quiet')
+        Invoke-FixtureGit $workerPath @('push', '--quiet', 'origin', $branch)
+        $originalRelease = Invoke-FixtureGit $workerPath @('rev-parse', 'HEAD')
+        Invoke-FixtureGit $workerPath @('checkout', 'dev', '--quiet')
+        [System.IO.File]::WriteAllText($pomPath, $pom.Replace('33.5.0-android', '33.7.2-android'))
+        Invoke-FixtureGit $workerPath @('commit', '-am', 'dependency fix', '--quiet')
+        Invoke-FixtureGit $workerPath @('push', '--quiet', 'origin', 'dev')
+        $devCommit = Invoke-FixtureGit $workerPath @('rev-parse', 'HEAD')
+        Invoke-FixtureGit $workerPath @('checkout', $branch, '--quiet')
+        $savedRefresh = $env:REFRESH_RELEASE_BRANCH
+        $savedExpected = $env:EXPECTED_DEV_COMMIT
+        try {
+            $fixtureStatus = 200
+            $fixtureVersions = @()
+            $env:REFRESH_RELEASE_BRANCH = 'false'
+            & $refreshScript
+            if ((Invoke-FixtureGit $workerPath @('rev-parse', 'HEAD')) -ne $originalRelease) {
+                throw 'Prepare changed an existing branch without an explicit refresh.'
+            }
+            $env:REFRESH_RELEASE_BRANCH = 'true'
+            $env:EXPECTED_DEV_COMMIT = $originalRelease
+            Assert-RefreshRejected 'reviewed dev commit'
+            $env:EXPECTED_DEV_COMMIT = $devCommit
+            Invoke-FixtureGit $workerPath @('tag', $version)
+            Invoke-FixtureGit $workerPath @('push', '--quiet', 'origin', "refs/tags/$version")
+            Assert-RefreshRejected 'Tag'
+            Invoke-FixtureGit $workerPath @('push', '--quiet', 'origin', ":refs/tags/$version")
+            $fixtureVersions = @([pscustomobject]@{ version = $version; isDeleted = $true })
+            Assert-RefreshRejected 'exists or is reserved'
+            $fixtureVersions = @()
+            $fixtureStatus = 403
+            Assert-RefreshRejected 'HTTP 403'
+            $fixtureStatus = 200
+            & $refreshScript
+            $null = Assert-ReleaseBranchVersionChange -RepositoryPath $workerPath -BaseRef 'refs/remotes/origin/dev' -BranchRef "refs/heads/$branch" -Version $version
+            Invoke-FixtureGit $workerPath @('merge-base', '--is-ancestor', $devCommit, 'HEAD')
+            if (-not ([System.IO.File]::ReadAllText($pomPath)).Contains('33.7.2-android')) {
+                throw 'Refresh did not include the reviewed dependency fix.'
+            }
+            $refreshed = Invoke-FixtureGit $workerPath @('rev-parse', 'HEAD')
+            & $refreshScript
+            if ((Invoke-FixtureGit $workerPath @('rev-parse', 'HEAD')) -ne $refreshed) {
+                throw 'Repeating refresh created a different release commit.'
+            }
+        }
+        finally {
+            $env:REFRESH_RELEASE_BRANCH = $savedRefresh
+            $env:EXPECTED_DEV_COMMIT = $savedExpected
+        }
+    } $fixtureRoot $pipeline
+    Write-Host 'Unpublished release branch refresh tests passed.'
 }
 finally {
     if (Test-Path -LiteralPath $fixtureRoot) {

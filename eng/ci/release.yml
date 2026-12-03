@@ -10,6 +10,9 @@
 # Supplying version and previousTag also previews notes during preflight/prepare.
 # Do not edit the draft until integration completes. Retries preserve its notes
 # and require the selected previousTag comparison link to remain present.
+# To include reviewed dev fixes in an existing unpublished release branch, queue
+# prepare with refreshReleaseBranch=true and expectedDevCommit set to that SHA.
+# Refresh merges dev without rewriting history and rejects an existing tag/package.
 #
 # GitHub access uses the shared Azure GitHub App installation token. No personal
 # access token or user identity is involved. Host integration opens one PR to
@@ -37,6 +40,14 @@ parameters:
     default: ''
   - name: releaseHighlights
     displayName: 'Release highlights (optional Markdown)'
+    type: string
+    default: ''
+  - name: refreshReleaseBranch
+    displayName: 'Prepare only: merge reviewed dev into an unpublished release branch'
+    type: boolean
+    default: false
+  - name: expectedDevCommit
+    displayName: 'Expected dev commit (required for refresh)'
     type: string
     default: ''
 
@@ -187,11 +198,36 @@ extends:
                     if ($LASTEXITCODE -ne 0) { throw "Checking out existing branch '$branch' failed." }
 
                     $releaseInfo = Assert-ReleaseBranchVersionChange -RepositoryPath $workerPath -BaseRef 'refs/remotes/origin/dev' -BranchRef "refs/heads/$branch" -Version $version
+                    if ($env:REFRESH_RELEASE_BRANCH -eq 'true') {
+                      $devCommit = git -C $workerPath rev-parse refs/remotes/origin/dev
+                      if ($LASTEXITCODE -ne 0 -or $env:EXPECTED_DEV_COMMIT -notmatch '^[0-9a-fA-F]{40}$' -or
+                          $devCommit -ne $env:EXPECTED_DEV_COMMIT) {
+                        throw 'Refreshing requires expectedDevCommit to match the reviewed dev commit.'
+                      }
+                      $tag = git -C $workerPath ls-remote --tags origin "refs/tags/$version"
+                      if ($LASTEXITCODE -ne 0) { throw "Checking tag '$version' before refresh failed." }
+                      if ($tag) { throw "Tag '$version' already exists; the release branch cannot be refreshed." }
+                      $feedUri = "https://feeds.dev.azure.com/$($env:ARTIFACTS_ORGANIZATION)/$($env:ARTIFACTS_FEED_PROJECT_ID)/_apis/packaging/feeds/$($env:ARTIFACTS_FEED_ID)/packages?packageNameQuery=Microsoft.Azure.Functions.JavaWorker&includeAllVersions=true&includeDeleted=true&api-version=7.1"
+                      $packages = Invoke-RestMethod -Uri $feedUri -Headers @{ Authorization = "Bearer $($env:SYSTEM_ACCESSTOKEN)" } -SkipHttpErrorCheck -StatusCodeVariable feedStatus
+                      if ($feedStatus -ne 200) { throw "Checking the feed before refresh failed with HTTP $feedStatus." }
+                      $published = @($packages.value | Where-Object { $_.name -eq 'Microsoft.Azure.Functions.JavaWorker' } |
+                        ForEach-Object { $_.versions } | Where-Object { $_.version -eq $version })
+                      if ($published.Count -gt 0) { throw "Package version $version exists or is reserved; the release branch cannot be refreshed." }
+                      git -C $workerPath merge --no-edit refs/remotes/origin/dev
+                      if ($LASTEXITCODE -ne 0) { throw 'Merging reviewed dev into the release branch failed. Resolve the conflict before retrying.' }
+                      $releaseInfo = Assert-ReleaseBranchVersionChange -RepositoryPath $workerPath -BaseRef 'refs/remotes/origin/dev' -BranchRef "refs/heads/$branch" -Version $version
+                      git -C $workerPath push origin "HEAD:refs/heads/$branch"
+                      if ($LASTEXITCODE -ne 0) { throw 'Pushing the refreshed release branch failed. Check whether another run changed it.' }
+                      Write-Host "Release branch '$branch' now includes reviewed dev commit $devCommit."
+                    }
                     Write-Host "Release branch '$branch' already exists with the requested version."
                     Write-Host "Validated only the POM version change from $($releaseInfo.BaseVersion) to $version."
                     exit 0
                   }
 
+                  if ($env:REFRESH_RELEASE_BRANCH -eq 'true') {
+                    throw 'Refreshing requires an existing release branch.'
+                  }
                   $tag = git -C $workerPath ls-remote --tags origin "refs/tags/$version"
                   if ($LASTEXITCODE -ne 0) { throw "Checking remote tag '$version' failed." }
                   if ($tag) { throw "Tag '$version' already exists; choose a new release version." }
@@ -233,6 +269,12 @@ extends:
                 env:
                   RELEASE_VERSION: ${{ parameters.version }}
                   WORKER_REPOSITORY: Azure/azure-functions-java-worker
+                  REFRESH_RELEASE_BRANCH: ${{ parameters.refreshReleaseBranch }}
+                  EXPECTED_DEV_COMMIT: ${{ parameters.expectedDevCommit }}
+                  SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+                  ARTIFACTS_ORGANIZATION: azfunc
+                  ARTIFACTS_FEED_PROJECT_ID: e6a70c92-4128-439f-8012-382fe78d6396
+                  ARTIFACTS_FEED_ID: eb652719-f36a-4e78-8541-e13a3cd655f9
 
       - stage: PublishRelease
         displayName: 'Publish package and prepare release'
