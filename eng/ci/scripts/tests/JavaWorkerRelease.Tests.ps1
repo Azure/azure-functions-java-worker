@@ -110,3 +110,78 @@ foreach ($refspec in $refspecs) {
     }
 }
 Write-Host 'Release pipeline Git refspec tests passed.'
+
+$fixtureRoot = Join-Path ([System.IO.Path]::GetTempPath()) "java-worker-release-tests-$([guid]::NewGuid())"
+function New-HostFixture {
+    param([string] $Notes)
+    $repository = Join-Path $fixtureRoot ([guid]::NewGuid().ToString())
+    $propsDirectory = Join-Path (Join-Path $repository 'eng') 'build'
+    New-Item -ItemType Directory -Path $propsDirectory -Force | Out-Null
+    git -C $repository init --quiet
+    if ($LASTEXITCODE -ne 0) { throw 'Initializing Host fixture failed.' }
+    git -C $repository config user.name 'Release test'
+    git -C $repository config user.email 'release-test@example.test'
+    git -C $repository config core.autocrlf false
+    git -C $repository checkout -b dev --quiet
+    if ($LASTEXITCODE -ne 0) { throw 'Creating Host fixture base branch failed.' }
+    [System.IO.File]::WriteAllText(
+        (Join-Path $propsDirectory 'Workers.Java.props'),
+        '<PackageReference Include="Microsoft.Azure.Functions.JavaWorker" VersionOverride="2.19.5" />',
+        [System.Text.UTF8Encoding]::new($false)
+    )
+    [System.IO.File]::WriteAllText((Join-Path $repository 'release_notes.md'), $Notes, [System.Text.UTF8Encoding]::new($false))
+    git -C $repository add .
+    git -C $repository commit -m base --quiet
+    if ($LASTEXITCODE -ne 0) { throw 'Committing Host fixture base failed.' }
+    git -C $repository checkout -b release-test --quiet
+    if ($LASTEXITCODE -ne 0) { throw 'Creating Host fixture release branch failed.' }
+    return $repository
+}
+function Assert-HostNotesRejected {
+    param([string] $Repository)
+    $rejected = $false
+    try {
+        $null = Assert-HostJavaWorkerBranchChanges -RepositoryPath $Repository -BaseRef 'dev' -BranchRef 'release-test' -Version $version
+    }
+    catch {
+        if ($_.Exception.Message -notlike '*only the expected Java Worker release note*') { throw }
+        $rejected = $true
+    }
+    if (-not $rejected) { throw 'An unrelated Host release note change was accepted.' }
+}
+try {
+    $entry = "- Update Java Worker Version to [$version](https://github.com/Azure/azure-functions-java-worker/releases/tag/$version)"
+    foreach ($attack in @(
+        @{ Base = "first`n---`nlast`n"; Changed = "first`nlast`n$entry`n" },
+        @{ Base = "first`nsecond`nlast`n"; Changed = "second`nlast`nfirst`n$entry" }
+    )) {
+        $repository = New-HostFixture -Notes $attack.Base
+        Update-HostJavaWorkerVersion -RepositoryPath $repository -Version $version
+        [System.IO.File]::WriteAllText((Join-Path $repository 'release_notes.md'), $attack.Changed, [System.Text.UTF8Encoding]::new($false))
+        git -C $repository add .
+        git -C $repository commit -m unexpected --quiet
+        if ($LASTEXITCODE -ne 0) { throw 'Committing unexpected Host fixture change failed.' }
+        Assert-HostNotesRejected -Repository $repository
+    }
+
+    foreach ($notes in @("first`nlast", "first`r`nlast", "first`nlast`n", "first`n---")) {
+        $repository = New-HostFixture -Notes $notes
+        Update-HostJavaWorkerVersion -RepositoryPath $repository -Version $version
+        git -C $repository add .
+        git -C $repository commit -m release --quiet
+        if ($LASTEXITCODE -ne 0) { throw 'Committing Host fixture release failed.' }
+        $null = Assert-HostJavaWorkerBranchChanges -RepositoryPath $repository -BaseRef 'dev' -BranchRef 'release-test' -Version $version
+
+        [System.IO.File]::AppendAllText((Join-Path $repository 'release_notes.md'), "unrelated`n")
+        git -C $repository add .
+        git -C $repository commit -m unrelated --quiet
+        if ($LASTEXITCODE -ne 0) { throw 'Committing unrelated Host fixture change failed.' }
+        Assert-HostNotesRejected -Repository $repository
+    }
+}
+finally {
+    if (Test-Path -LiteralPath $fixtureRoot) {
+        Remove-Item -LiteralPath $fixtureRoot -Recurse -Force
+    }
+}
+Write-Host 'Host release note branch validation tests passed.'

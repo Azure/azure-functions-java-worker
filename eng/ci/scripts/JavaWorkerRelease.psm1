@@ -272,12 +272,24 @@ function Assert-HostJavaWorkerBranchChanges {
     }
 
     if (-not $hasBaseEntry) {
-        $noteLines = @(git -C $RepositoryPath diff --unified=0 "$mergeBase...$BranchRef" -- release_notes.md |
-            Where-Object { $_ -match '^[+-]' -and $_ -notmatch '^(---|\+\+\+)' })
+        $notesDiff = @(git -C $RepositoryPath diff --unified=0 "$mergeBase...$BranchRef" -- release_notes.md)
         if ($LASTEXITCODE -ne 0) {
             throw "Validating release_notes.md on '$BranchRef' failed."
         }
-        if ($noteLines.Count -ne 1 -or $noteLines[0] -cne "+$entry") {
+        $hunks = @(for ($i = 0; $i -lt $notesDiff.Count; $i++) {
+            if ($notesDiff[$i] -match '^@@ ') { $i }
+        })
+        if ($hunks.Count -ne 1) {
+            throw "Host branch '$BranchRef' must contain only the expected Java Worker release note."
+        }
+        $noteLines = @($notesDiff | Select-Object -Skip ($hunks[0] + 1))
+        $onlyEntry = $noteLines.Count -eq 1 -and $noteLines[0] -ceq "+$entry"
+        $addedFinalNewline = $noteLines.Count -eq 4 -and
+            $noteLines[0].StartsWith('-') -and
+            $noteLines[1] -ceq '\ No newline at end of file' -and
+            $noteLines[2] -ceq ('+' + $noteLines[0].Substring(1)) -and
+            $noteLines[3] -ceq "+$entry"
+        if (-not $onlyEntry -and -not $addedFinalNewline) {
             throw "Host branch '$BranchRef' must contain only the expected Java Worker release note."
         }
     }
