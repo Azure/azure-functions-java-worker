@@ -91,12 +91,12 @@ namespace Azure.Functions.Java.Tests.E2E
         public static async Task<bool> InvokeEventGridTrigger(string functionName, JObject jsonContent, HttpStatusCode expectedStatusCode=HttpStatusCode.Accepted)
         {
             string uri = $"{Constants.FunctionsHostUrl}/runtime/webhooks/eventgrid?functionName={functionName}";
-            using (HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Get, uri))
+            using (HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, uri))
             {
                 request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
                 request.Headers.Add("aeg-event-type", "Notification");
                 request.Content = new StringContent(
-                    jsonContent.ToString(),
+                    new JArray(jsonContent).ToString(),
                     Encoding.UTF8,
                     "application/json"
                 );

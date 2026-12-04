@@ -6,13 +6,13 @@ capabilities are set based on environment variables during FunctionEnvironmentRe
 """
 
 import pytest
-from azure_functions_test_kit import LinuxConsumptionTestEnvironment
+from azure_functions_test_kit import FlexConsumptionTestEnvironment
 
 
 @pytest.fixture
 def test_env():
     """Create a fresh test environment for each test with no apps uploaded"""
-    with LinuxConsumptionTestEnvironment(apps_to_upload=[]) as env:
+    with FlexConsumptionTestEnvironment(apps_to_upload=[]) as env:
         yield env
 
 

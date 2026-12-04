@@ -14,19 +14,19 @@ import com.microsoft.durabletask.azurefunctions.DurableOrchestrationTrigger;
 /**
  * Azure Durable Functions with HTTP trigger.
  */
-public class DurableFunctions {
+public final class DurableFunctions {
     /**
      * This HTTP-triggered function starts the orchestration.
      */
     @FunctionName("StartOrchestration")
     public HttpResponseMessage startOrchestration(
-            @HttpTrigger(name = "req", methods = {HttpMethod.GET, HttpMethod.POST}, authLevel = AuthorizationLevel.ANONYMOUS) HttpRequestMessage<Optional<String>> request,
-            @DurableClientInput(name = "durableContext") DurableClientContext durableContext,
+            @HttpTrigger(name = "req", methods = {HttpMethod.GET, HttpMethod.POST}, authLevel = AuthorizationLevel.ANONYMOUS) final HttpRequestMessage<Optional<String>> request,
+            @DurableClientInput(name = "durableContext") final DurableClientContext durableContext,
             final ExecutionContext context) {
         context.getLogger().info("Java HTTP trigger processed a request.");
 
-        DurableTaskClient client = durableContext.getClient();
-        String instanceId = client.scheduleNewOrchestrationInstance("Cities");
+        final DurableTaskClient client = durableContext.getClient();
+        final String instanceId = client.scheduleNewOrchestrationInstance("Cities");
         context.getLogger().info("Created new Java orchestration with instance ID = " + instanceId);
         return durableContext.createCheckStatusResponse(request, instanceId);
     }
@@ -37,7 +37,7 @@ public class DurableFunctions {
      */
     @FunctionName("Cities")
     public String citiesOrchestrator(
-            @DurableOrchestrationTrigger(name = "orchestratorRequestProtoBytes") String orchestratorRequestProtoBytes) {
+            @DurableOrchestrationTrigger(name = "orchestratorRequestProtoBytes") final String orchestratorRequestProtoBytes) {
         return OrchestrationRunner.loadAndRun(orchestratorRequestProtoBytes, ctx -> {
             String result = "";
             result += ctx.callActivity("Capitalize", "Tokyo", String.class).await() + ", ";
@@ -53,7 +53,7 @@ public class DurableFunctions {
      */
     @FunctionName("Capitalize")
     public String capitalize(
-            @DurableActivityTrigger(name = "name") String name,
+            @DurableActivityTrigger(name = "name") final String name,
             final ExecutionContext context) {
         context.getLogger().info("Capitalizing: " + name);
         return name.toUpperCase();

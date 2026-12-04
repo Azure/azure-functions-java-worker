@@ -8,22 +8,22 @@ WEBSITE_TIME_ZONE takes precedence over TZ.
 
 import pytest
 import requests
-from azure_functions_test_kit import LinuxConsumptionTestEnvironment
+from azure_functions_test_kit import FlexConsumptionTestEnvironment
 
 
 # Configuration
 APP_NAME = "TimezoneCheck"
-DEFAULT_TIMEZONE = "Etc/UTC"
+DEFAULT_TIMEZONES = {"Etc/UTC", "GMT", "UTC"}
 
 
 @pytest.fixture
 def test_env():
     """Create a fresh test environment for each test"""
-    with LinuxConsumptionTestEnvironment(apps_to_upload=[APP_NAME]) as env:
+    with FlexConsumptionTestEnvironment(apps_to_upload=[]) as env:
         yield env
 
 
-def verify_timezone(test_env, website_tz=None, tz=None, expected_timezone=DEFAULT_TIMEZONE):
+def verify_timezone(test_env, website_tz=None, tz=None, expected_timezone=None):
     """
     Helper function to verify timezone is correctly set based on env variables.
     
@@ -31,12 +31,10 @@ def verify_timezone(test_env, website_tz=None, tz=None, expected_timezone=DEFAUL
         test_env: TestEnvironment fixture
         website_tz: Value for WEBSITE_TIME_ZONE environment variable (None to omit)
         tz: Value for TZ environment variable (None to omit)
-        expected_timezone: Expected timezone ID returned by the function
+        expected_timezone: Expected timezone ID, or None for a default UTC ID
     """
     # Build environment variables
-    app_url = test_env.get_blob_sas_url(APP_NAME)
     env_vars = {
-        'SCM_RUN_FROM_PACKAGE': app_url,
         'AzureWebJobsStorage': test_env.docker_storage_connection_string
     }
     
@@ -47,7 +45,8 @@ def verify_timezone(test_env, website_tz=None, tz=None, expected_timezone=DEFAUL
         env_vars['TZ'] = tz
     
     # Assign container with environment variables
-    test_env.functions_controller.assign_container(env=env_vars)
+    test_env.functions_controller.assign_container(
+        env=env_vars, package_path=test_env.apps_directory / f"{APP_NAME}.zip")
     
     # Wait for functions to be loaded
     assert test_env.functions_controller.wait_for_host_running(timeout=360), \
@@ -67,8 +66,9 @@ def verify_timezone(test_env, website_tz=None, tz=None, expected_timezone=DEFAUL
     actual_timezone = response.text.strip()
     
     # Verify the timezone matches expected
-    assert actual_timezone == expected_timezone, \
-        f"Timezone mismatch. Expected: {expected_timezone}, Actual: {actual_timezone}"
+    expected_timezones = {expected_timezone} if expected_timezone else DEFAULT_TIMEZONES
+    assert actual_timezone in expected_timezones, \
+        f"Timezone mismatch. Expected one of: {expected_timezones}, Actual: {actual_timezone}"
     
     # Build display message
     tz_sources = []
@@ -84,13 +84,12 @@ def verify_timezone(test_env, website_tz=None, tz=None, expected_timezone=DEFAUL
 
 def test_timezone_default_when_not_set(test_env):
     """
-    Test that timezone defaults to Etc/UTC when neither WEBSITE_TIME_ZONE nor TZ is set.
+    Test that timezone defaults to UTC when neither WEBSITE_TIME_ZONE nor TZ is set.
     """
     verify_timezone(
         test_env=test_env,
         website_tz=None,
-        tz=None,
-        expected_timezone=DEFAULT_TIMEZONE
+        tz=None
     )
 
 

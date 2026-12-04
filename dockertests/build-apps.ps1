@@ -1,17 +1,16 @@
 #!/usr/bin/env pwsh
 <#
 .SYNOPSIS
-    Build and package Azure Functions Java apps into squashfs packages.
+    Build and package Azure Functions Java apps into ZIP packages.
 
 .DESCRIPTION
     This script iterates through each directory in app-src, runs mvn clean package,
-    and creates a squashfs package from the target/azure-functions/* contents.
+    and creates a ZIP package from the target/azure-functions/* contents.
     The packages are placed in the apps directory.
 
 .NOTES
     Requires:
     - Maven (mvn)
-    - Docker (for creating squashfs packages)
 #>
 
 param(
@@ -30,21 +29,6 @@ if (-not (Test-Path $AppsPath)) {
     New-Item -ItemType Directory -Path $AppsPath | Out-Null
 }
 
-# Check if Docker is available
-$docker = Get-Command docker -ErrorAction SilentlyContinue
-if (-not $docker) {
-    Write-Host "[ERROR] Docker not found. Please install Docker Desktop." -ForegroundColor Red
-    Write-Host "   Download from: https://www.docker.com/products/docker-desktop" -ForegroundColor Yellow
-    exit 1
-}
-
-# Verify Docker is running
-docker ps 2>&1 | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "[ERROR] Docker is not running. Please start Docker Desktop." -ForegroundColor Red
-    exit 1
-}
-
 # Get all directories in app-src
 $appDirs = Get-ChildItem -Path $AppSrcPath -Directory
 
@@ -54,7 +38,7 @@ if ($appDirs.Count -eq 0) {
 }
 
 Write-Host "[INFO] Building and packaging $($appDirs.Count) application(s)..." -ForegroundColor Green
-Write-Host "[INFO] Using Docker to create squashfs packages" -ForegroundColor Cyan
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 Write-Host ""
 
 $successCount = 0
@@ -64,7 +48,7 @@ foreach ($appDir in $appDirs) {
     $appName = $appDir.Name
     $appPath = $appDir.FullName
     $targetAzureFunctionsPath = Join-Path $appPath "target\azure-functions"
-    $packagePath = Join-Path $AppsPath "$appName.squashfs"
+    $packagePath = Join-Path $AppsPath "$appName.zip"
     
     Write-Host "========================================================================" -ForegroundColor Cyan
     Write-Host "[PACKAGE] Processing: $appName" -ForegroundColor Cyan
@@ -109,8 +93,8 @@ foreach ($appDir in $appDirs) {
         $functionAppPath = $functionAppDirs[0].FullName
         Write-Host "[INFO] Function app directory: $($functionAppDirs[0].Name)" -ForegroundColor Gray
         
-        # Step 3: Create squashfs package using Docker
-        Write-Host "[PACKAGE] Creating squashfs package using Docker..." -ForegroundColor Yellow
+        # Step 3: Create a ZIP package with the function app contents at its root.
+        Write-Host "[PACKAGE] Creating ZIP package..." -ForegroundColor Yellow
         
         # Remove old package if exists
         if (Test-Path $packagePath) {
@@ -118,49 +102,10 @@ foreach ($appDir in $appDirs) {
             Write-Host "[INFO] Removed existing package" -ForegroundColor Gray
         }
         
-        # Get the parent directory for the package (for volume mount)
-        $packageDir = Split-Path -Parent $packagePath
-        $packageFileName = Split-Path -Leaf $packagePath
-        
         Write-Host "[INFO] Source: $functionAppPath" -ForegroundColor Gray
         Write-Host "[INFO] Output: $packagePath" -ForegroundColor Gray
-        
-        # Prefer mksquashfs on the host. The CI agents cannot reach Docker Hub, and running the
-        # tool directly also avoids an apt-get from inside the container.
-        $mksquashfs = Get-Command mksquashfs -ErrorAction SilentlyContinue
 
-        if ($mksquashfs) {
-            Write-Host "[INFO] Creating squashfs package with mksquashfs..." -ForegroundColor DarkGray
-            $packageOutput = & mksquashfs $functionAppPath $packagePath -noappend -comp gzip 2>&1
-            $packageExitCode = $LASTEXITCODE
-        }
-        else {
-            # Fallback for machines without squashfs-tools (e.g. Windows dev boxes). Uses the MCR
-            # mirror because Docker Hub is not reachable from CI.
-            Write-Host "[INFO] mksquashfs not found; falling back to Docker..." -ForegroundColor DarkGray
-            $dockerArgs = @(
-                "run"
-                "--rm"
-                "-v"
-                "${functionAppPath}:/source"
-                "-v"
-                "${packageDir}:/output"
-                "mcr.microsoft.com/mirror/docker/library/ubuntu:22.04"
-                "bash"
-                "-c"
-                "apt-get update -qq && apt-get install -y -qq squashfs-tools > /dev/null 2>&1 && mksquashfs /source /output/$packageFileName -noappend -comp gzip"
-            )
-
-            $packageOutput = & docker @dockerArgs 2>&1
-            $packageExitCode = $LASTEXITCODE
-        }
-        
-        if ($packageExitCode -ne 0) {
-            Write-Host "[ERROR] Failed to create squashfs package for $appName" -ForegroundColor Red
-            Write-Host $packageOutput -ForegroundColor DarkGray
-            $failCount++
-            continue
-        }
+        [System.IO.Compression.ZipFile]::CreateFromDirectory($functionAppPath, $packagePath)
         
         # Verify package was created and get size
         if (-not (Test-Path $packagePath)) {
@@ -172,7 +117,7 @@ foreach ($appDir in $appDirs) {
         $packageSize = (Get-Item $packagePath).Length
         $packageSizeMB = [math]::Round($packageSize / 1MB, 2)
         
-        Write-Host "[OK] Package created: $appName.squashfs ($packageSizeMB MB)" -ForegroundColor Green
+        Write-Host "[OK] Package created: $appName.zip ($packageSizeMB MB)" -ForegroundColor Green
         $successCount++
         
     }

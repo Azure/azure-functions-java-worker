@@ -7,7 +7,7 @@ import time
 import requests
 from pathlib import Path
 from dotenv import load_dotenv
-from utils import LinuxConsumptionTestEnvironment, FunctionsContainerController
+from azure_functions_test_kit import FlexConsumptionTestEnvironment, FunctionsContainerController
 
 # Load environment variables from .env file
 env_file = Path(__file__).parent / '.env'
@@ -24,28 +24,21 @@ def example_with_test_environment():
     print("Example 1: Using TestEnvironment (Recommended)")
     print("=" * 80)
     
-    # TestEnvironment handles Azurite, app uploads, and SAS token generation
+    # TestEnvironment handles Azurite and Functions container startup
     # Configuration can be set via environment variables or parameters
     # Set FUNCTIONS_TEST_WORKER_DIR env var or it will auto-detect ./worker directory
-    with LinuxConsumptionTestEnvironment(
-        apps_to_upload=["app"]  # Most config comes from env vars or defaults
+    with FlexConsumptionTestEnvironment(
+        apps_to_upload=[]  # Flex stages the local ZIP rather than downloading a package
     ) as env:
-        
-        # List available apps
-        print("\n📋 Available apps:")
-        for app_name in env.list_uploaded_apps().keys():
-            print(f"   - {app_name}")
-        
-        # Get app URL and assign container directly through the controller
-        app_url = env.get_blob_sas_url('app')  # Supports with or without extension
+
         env.functions_controller.assign_container(
             env={
-                'SCM_RUN_FROM_PACKAGE': app_url,
                 'JAVA_ENABLE_SDK_TYPES': 'false',
                 'JAVA_ENABLE_OPENTELEMETRY': 'true',
                 'AzureWebJobsStorage': env.docker_storage_connection_string,
                 'PDFProcessorSTORAGE': env.docker_storage_connection_string
-            }
+            },
+            package_path=env.apps_directory / "app.zip"
         )
         
         # Wait for functions to be loaded

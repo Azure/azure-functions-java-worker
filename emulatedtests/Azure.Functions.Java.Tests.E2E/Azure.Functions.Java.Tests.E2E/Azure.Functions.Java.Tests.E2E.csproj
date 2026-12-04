@@ -16,9 +16,6 @@
   </ItemGroup>
 
   <ItemGroup>
-    <None Update="confluent_cloud_cacert.pem">
-      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
-    </None>
     <None Update="testBlobTrigger.txt">
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
     </None>

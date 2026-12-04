@@ -26,7 +26,8 @@ public class ProcessBlobUpload {
     public void run(
         @BlobTrigger(
             name = "sourceBlob",
-            path = "unprocessed-pdf/{name}"
+            path = "unprocessed-pdf/{name}",
+            source = "EventGrid"
         ) BlobClient sourceBlob,
         @BindingName("name") String blobName,
         @BlobInput(
