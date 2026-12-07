@@ -13,6 +13,8 @@
 # To include reviewed dev fixes in an existing unpublished release branch, queue
 # prepare with refreshReleaseBranch=true and expectedDevCommit set to that SHA.
 # Refresh merges dev without rewriting history and rejects an existing tag/package.
+# Refresh and publish each fail while another run of this pipeline is active, so
+# a refresh cannot move the branch under a publish.
 #
 # GitHub access uses the shared Azure GitHub App installation token. No personal
 # access token or user identity is involved. Host integration opens one PR to
@@ -213,6 +215,10 @@ extends:
                       $published = @($packages.value | Where-Object { $_.name -eq 'Microsoft.Azure.Functions.JavaWorker' } |
                         ForEach-Object { $_.versions } | Where-Object { $_.version -eq $version })
                       if ($published.Count -gt 0) { throw "Package version $version exists or is reserved; the release branch cannot be refreshed." }
+                      $runsUri = "$($env:SYSTEM_COLLECTIONURI.TrimEnd('/'))/$($env:SYSTEM_TEAMPROJECTID)/_apis/build/builds?definitions=$($env:SYSTEM_DEFINITIONID)&statusFilter=inProgress,notStarted&api-version=7.1"
+                      $runs = Invoke-RestMethod -Uri $runsUri -Headers @{ Authorization = "Bearer $($env:SYSTEM_ACCESSTOKEN)" } -SkipHttpErrorCheck -StatusCodeVariable runsStatus
+                      if ($runsStatus -ne 200) { throw "Checking for other active release runs failed with HTTP $runsStatus." }
+                      Assert-NoOtherActiveReleaseRun -Runs @($runs.value) -CurrentBuildId $env:BUILD_BUILDID
                       git -C $workerPath merge --no-edit refs/remotes/origin/dev
                       if ($LASTEXITCODE -ne 0) { throw 'Merging reviewed dev into the release branch failed. Resolve the conflict before retrying.' }
                       $releaseInfo = Assert-ReleaseBranchVersionChange -RepositoryPath $workerPath -BaseRef 'refs/remotes/origin/dev' -BranchRef "refs/heads/$branch" -Version $version
@@ -272,6 +278,10 @@ extends:
                   REFRESH_RELEASE_BRANCH: ${{ parameters.refreshReleaseBranch }}
                   EXPECTED_DEV_COMMIT: ${{ parameters.expectedDevCommit }}
                   SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+                  SYSTEM_COLLECTIONURI: $(System.CollectionUri)
+                  SYSTEM_TEAMPROJECTID: $(System.TeamProjectId)
+                  SYSTEM_DEFINITIONID: $(System.DefinitionId)
+                  BUILD_BUILDID: $(Build.BuildId)
                   ARTIFACTS_ORGANIZATION: azfunc
                   ARTIFACTS_FEED_PROJECT_ID: e6a70c92-4128-439f-8012-382fe78d6396
                   ARTIFACTS_FEED_ID: eb652719-f36a-4e78-8541-e13a3cd655f9
@@ -330,6 +340,10 @@ extends:
                     throw "Selected official build run $($env:OFFICIAL_BUILD_RUN_ID) is $($officialRun.status) with result '$($officialRun.result)'; only completed successful runs may be published."
                   }
                   Write-Host "Selected official build run completed with result '$($officialRun.result)'."
+                  $runsUri = "$($env:SYSTEM_COLLECTIONURI.TrimEnd('/'))/$($env:SYSTEM_TEAMPROJECTID)/_apis/build/builds?definitions=$($env:SYSTEM_DEFINITIONID)&statusFilter=inProgress,notStarted&api-version=7.1"
+                  $runs = Invoke-RestMethod -Uri $runsUri -Headers @{ Authorization = "Bearer $($env:SYSTEM_ACCESSTOKEN)" } -SkipHttpErrorCheck -StatusCodeVariable runsStatus
+                  if ($runsStatus -ne 200) { throw "Checking for other active release runs failed with HTTP $runsStatus." }
+                  Assert-NoOtherActiveReleaseRun -Runs @($runs.value) -CurrentBuildId $env:BUILD_BUILDID
 
                   $workerPath = "$(Pipeline.Workspace)/s/worker"
                   $artifactPath = Join-Path $env:PIPELINE_WORKSPACE 'officialBuild/drop'
@@ -379,8 +393,9 @@ extends:
                   }
                   git -C $workerPath cat-file -e "$($buildCommit)^{commit}"
                   if ($LASTEXITCODE -ne 0) { throw "Official build commit '$buildCommit' is not available in the GitHub checkout." }
-                  $releaseInfo = Assert-ReleaseBranchVersionChange -RepositoryPath $workerPath -BaseRef 'refs/remotes/origin/dev' -BranchRef "refs/remotes/origin/release/$version" -Version $version
-                  Write-Host "Validated only the POM version change from $($releaseInfo.BaseVersion) to $version."
+                  $releaseInfo = Assert-PublishReleaseBranch -RepositoryPath $workerPath -BaseRef 'refs/remotes/origin/dev' -BranchRef "refs/remotes/origin/release/$version" -Version $version -Commit $buildCommit
+                  if ($releaseInfo.Tagged) { Write-Host "Tag $version already references $buildCommit; this is a publish retry." }
+                  else { Write-Host "Validated only the POM version change from $($releaseInfo.BaseVersion) to $version." }
                   Write-Host "Validated $($packages[0].Name) from official build $($env:OFFICIAL_BUILD_RUN_ID) source commit $buildCommit."
                 displayName: 'Verify selected official build'
                 env:
@@ -392,6 +407,9 @@ extends:
                   PIPELINE_WORKSPACE: $(Pipeline.Workspace)
                   SYSTEM_ACCESSTOKEN: $(System.AccessToken)
                   SYSTEM_COLLECTIONURI: $(System.CollectionUri)
+                  SYSTEM_TEAMPROJECTID: $(System.TeamProjectId)
+                  SYSTEM_DEFINITIONID: $(System.DefinitionId)
+                  BUILD_BUILDID: $(Build.BuildId)
                   ARTIFACTS_ORGANIZATION: azfunc
                   ARTIFACTS_FEED_PROJECT_ID: e6a70c92-4128-439f-8012-382fe78d6396
                   ARTIFACTS_FEED_ID: eb652719-f36a-4e78-8541-e13a3cd655f9
@@ -423,8 +441,8 @@ extends:
                   if ($LASTEXITCODE -ne 0 -or $branchCommit -ne $commit) {
                     throw "Release branch tip '$branchCommit' no longer matches official build commit '$commit'."
                   }
-                  $releaseInfo = Assert-ReleaseBranchVersionChange -RepositoryPath $workerPath -BaseRef 'refs/remotes/origin/dev' -BranchRef "refs/remotes/origin/release/$version" -Version $version
-                  Write-Host "Revalidated only the POM version change from $($releaseInfo.BaseVersion) to $version."
+                  $releaseInfo = Assert-PublishReleaseBranch -RepositoryPath $workerPath -BaseRef 'refs/remotes/origin/dev' -BranchRef "refs/remotes/origin/release/$version" -Version $version -Commit $commit
+                  if (-not $releaseInfo.Tagged) { Write-Host "Revalidated only the POM version change from $($releaseInfo.BaseVersion) to $version." }
                   $auth = Get-GitHubAuthorization -RepositoryPath $workerPath -Repository $workerRepository
                   $tag = New-GitHubTag -Authorization $auth -Repository $workerRepository -Version $version -Commit $commit
                   Write-Host "Tag $version references $($tag.Commit). Created=$($tag.Created)"
@@ -556,8 +574,8 @@ extends:
                   if ($LASTEXITCODE -ne 0 -or $branchCommit -ne $buildCommit) {
                     throw "Release branch tip '$branchCommit' no longer matches the official build commit '$buildCommit'."
                   }
-                  $releaseInfo = Assert-ReleaseBranchVersionChange -RepositoryPath $workerPath -BaseRef 'refs/remotes/origin/dev' -BranchRef "refs/remotes/origin/release/$version" -Version $version
-                  Write-Host "Revalidated only the POM version change from $($releaseInfo.BaseVersion) to $version."
+                  $releaseInfo = Assert-PublishReleaseBranch -RepositoryPath $workerPath -BaseRef 'refs/remotes/origin/dev' -BranchRef "refs/remotes/origin/release/$version" -Version $version -Commit $buildCommit
+                  if (-not $releaseInfo.Tagged) { Write-Host "Revalidated only the POM version change from $($releaseInfo.BaseVersion) to $version." }
                   $auth = Get-GitHubAuthorization -RepositoryPath $workerPath -Repository $workerRepository
                   $pullRequest = New-GitHubPullRequest -Authorization $auth -Repository $workerRepository -Title "Merge release/$version back to dev" -Head "release/$version" -Base 'dev' -Body (Get-WorkerMergeBackPullRequestBody -Version $version)
                   if ($pullRequest.HeadSha -ne $buildCommit) {

@@ -189,6 +189,54 @@ function Assert-ReleaseBranchVersionChange {
     return [pscustomobject]@{ BaseVersion = $baseVersion; Version = $branchVersion }
 }
 
+function Assert-PublishReleaseBranch {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [string] $RepositoryPath,
+        [Parameter(Mandatory)] [string] $BaseRef,
+        [Parameter(Mandatory)] [string] $BranchRef,
+        [Parameter(Mandatory)] [string] $Version,
+        [Parameter(Mandatory)] [string] $Commit
+    )
+
+    # A tag is created only after the branch passes validation. Once it exists, a
+    # merged merge-back makes the release tip the merge base, so retries verify the
+    # tag instead of requiring an outstanding version diff.
+    $tagLines = @(git -C $RepositoryPath ls-remote --tags origin "refs/tags/$Version" "refs/tags/$Version^{}")
+    if ($LASTEXITCODE -ne 0) {
+        throw "Checking remote tag '$Version' failed."
+    }
+    if ($tagLines.Count -eq 0) {
+        return Assert-ReleaseBranchVersionChange -RepositoryPath $RepositoryPath -BaseRef $BaseRef -BranchRef $BranchRef -Version $Version
+    }
+
+    $peeled = @($tagLines | Where-Object { $_ -match "\srefs/tags/$([regex]::Escape($Version))\^\{\}$" })
+    $line = if ($peeled.Count -gt 0) { $peeled[0] } else { $tagLines[0] }
+    $tagCommit = ([string]$line -split '\s+')[0]
+    if ($tagCommit -ne $Commit) {
+        throw "Tag $Version points to $tagCommit, not the official build commit $Commit."
+    }
+    $branchVersion = Get-WorkerPomVersion -RepositoryPath $RepositoryPath -Ref $BranchRef
+    if ($branchVersion -ne $Version) {
+        throw "Release branch '$BranchRef' has POM version '$branchVersion', expected '$Version'."
+    }
+    return [pscustomobject]@{ BaseVersion = $null; Version = $branchVersion; Tagged = $true }
+}
+
+function Assert-NoOtherActiveReleaseRun {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [AllowEmptyCollection()] [object[]] $Runs,
+        [Parameter(Mandatory)] [string] $CurrentBuildId
+    )
+
+    $others = @($Runs | Where-Object { $null -ne $_ -and [string]$_.id -ne $CurrentBuildId -and $_.status -ne 'completed' })
+    if ($others.Count -gt 0) {
+        $names = ($others | ForEach-Object { "$($_.buildNumber) ($($_.id))" }) -join ', '
+        throw "Another release run is active: $names. Wait for it to finish, then rerun."
+    }
+}
+
 function Get-HostJavaWorkerVersion {
     [CmdletBinding()]
     param(
@@ -796,4 +844,4 @@ function New-GitHubDraftRelease {
     }
 }
 
-Export-ModuleMember -Function Get-GitHubAuthorization, Invoke-GitHubApi, Test-GitPushAccess, Test-GitHubWriteEndpoint, Get-RulesetBypass, Test-ReleaseVersion, Get-WorkerPomVersion, Assert-ReleaseBranchVersionChange, Get-HostJavaWorkerVersion, Assert-HostJavaWorkerBranchChanges, Set-WorkerPomVersion, Update-HostJavaWorkerVersion, Get-NuGetPackageMetadata, Get-HostJavaWorkerPullRequestBody, Get-WorkerMergeBackPullRequestBody, New-GitHubTag, New-GitHubPullRequest, Close-GitHubPullRequest, Assert-GitHubPreviousRelease, Get-GitHubReleaseNotes, New-GitHubDraftRelease
+Export-ModuleMember -Function Get-GitHubAuthorization, Invoke-GitHubApi, Test-GitPushAccess, Test-GitHubWriteEndpoint, Get-RulesetBypass, Test-ReleaseVersion, Get-WorkerPomVersion, Assert-ReleaseBranchVersionChange, Assert-PublishReleaseBranch, Assert-NoOtherActiveReleaseRun, Get-HostJavaWorkerVersion, Assert-HostJavaWorkerBranchChanges, Set-WorkerPomVersion, Update-HostJavaWorkerVersion, Get-NuGetPackageMetadata, Get-HostJavaWorkerPullRequestBody, Get-WorkerMergeBackPullRequestBody, New-GitHubTag, New-GitHubPullRequest, Close-GitHubPullRequest, Assert-GitHubPreviousRelease, Get-GitHubReleaseNotes, New-GitHubDraftRelease

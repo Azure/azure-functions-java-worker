@@ -315,6 +315,16 @@ try {
             if ($LASTEXITCODE -ne 0) { throw "Fixture Git command failed: $($GitArgs -join ' ')" }
             return $output
         }
+        function Assert-Throws {
+            param([scriptblock] $Action, [string] $ExpectedMessage)
+            $caught = $false
+            try { & $Action }
+            catch {
+                if ($_.Exception.Message -notlike "*$ExpectedMessage*") { throw }
+                $caught = $true
+            }
+            if (-not $caught) { throw "Expected an error containing '$ExpectedMessage'." }
+        }
         function Assert-RefreshRejected {
             param([string] $Message)
             $before = Invoke-FixtureGit $workerPath @('rev-parse', 'HEAD')
@@ -331,6 +341,10 @@ try {
         }
         function Invoke-RestMethod {
             param($Uri, $Headers, [switch] $SkipHttpErrorCheck, [string] $StatusCodeVariable)
+            if ($Uri -like '*/_apis/build/builds?definitions=*') {
+                Set-Variable -Name $StatusCodeVariable -Value 200 -Scope 1
+                return [pscustomobject]@{ value = @($fixtureRuns) }
+            }
             Set-Variable -Name $StatusCodeVariable -Value $fixtureStatus -Scope 1
             return [pscustomobject]@{
                 value = @([pscustomobject]@{
@@ -386,7 +400,12 @@ try {
         Invoke-FixtureGit $workerPath @('checkout', $branch, '--quiet')
         $savedRefresh = $env:REFRESH_RELEASE_BRANCH
         $savedExpected = $env:EXPECTED_DEV_COMMIT
+        $savedBuildId = $env:BUILD_BUILDID
+        $savedCollection = $env:SYSTEM_COLLECTIONURI
         try {
+            $env:BUILD_BUILDID = '100'
+            $env:SYSTEM_COLLECTIONURI = 'https://dev.azure.com/example/'
+            $fixtureRuns = @([pscustomobject]@{ id = 100; buildNumber = 'self'; status = 'inProgress' })
             $fixtureStatus = 200
             $fixtureVersions = @()
             $env:REFRESH_RELEASE_BRANCH = 'false'
@@ -408,6 +427,9 @@ try {
             $fixtureStatus = 403
             Assert-RefreshRejected 'HTTP 403'
             $fixtureStatus = 200
+            $fixtureRuns += [pscustomobject]@{ id = 101; buildNumber = 'publish'; status = 'inProgress' }
+            Assert-RefreshRejected 'Another release run is active: publish (101)'
+            $fixtureRuns = @($fixtureRuns[0])
             & $refreshScript
             $null = Assert-ReleaseBranchVersionChange -RepositoryPath $workerPath -BaseRef 'refs/remotes/origin/dev' -BranchRef "refs/heads/$branch" -Version $version
             Invoke-FixtureGit $workerPath @('merge-base', '--is-ancestor', $devCommit, 'HEAD')
@@ -419,10 +441,28 @@ try {
             if ((Invoke-FixtureGit $workerPath @('rev-parse', 'HEAD')) -ne $refreshed) {
                 throw 'Repeating refresh created a different release commit.'
             }
+
+            $releaseRef = 'refs/remotes/origin/release/2.19.6'
+            Invoke-FixtureGit $workerPath @('fetch', '--quiet', 'origin', "+refs/heads/${branch}:$releaseRef")
+            $null = Assert-PublishReleaseBranch -RepositoryPath $workerPath -BaseRef 'refs/remotes/origin/dev' -BranchRef $releaseRef -Version $version -Commit $refreshed
+            Invoke-FixtureGit $workerPath @('tag', '-f', '-a', $version, '-m', 'release', $refreshed)
+            Invoke-FixtureGit $workerPath @('push', '--quiet', 'origin', "refs/tags/$version")
+            Invoke-FixtureGit $workerPath @('checkout', 'dev', '--quiet')
+            Invoke-FixtureGit $workerPath @('merge', '--no-ff', '--quiet', '-m', 'merge-back', $branch)
+            Invoke-FixtureGit $workerPath @('push', '--quiet', 'origin', 'dev')
+            Invoke-FixtureGit $workerPath @('fetch', '--quiet', 'origin', '+refs/heads/dev:refs/remotes/origin/dev')
+            Assert-Throws { Assert-ReleaseBranchVersionChange -RepositoryPath $workerPath -BaseRef 'refs/remotes/origin/dev' -BranchRef $releaseRef -Version $version } 'must be greater than the base version'
+            $retry = Assert-PublishReleaseBranch -RepositoryPath $workerPath -BaseRef 'refs/remotes/origin/dev' -BranchRef $releaseRef -Version $version -Commit $refreshed
+            if (-not $retry.Tagged) { throw 'A merged merge-back retry did not use the existing tag.' }
+            Assert-Throws { Assert-PublishReleaseBranch -RepositoryPath $workerPath -BaseRef 'refs/remotes/origin/dev' -BranchRef $releaseRef -Version $version -Commit $originalRelease } 'not the official build commit'
+            Invoke-FixtureGit $workerPath @('push', '--quiet', 'origin', ":refs/tags/$version")
+            Assert-Throws { Assert-PublishReleaseBranch -RepositoryPath $workerPath -BaseRef 'refs/remotes/origin/dev' -BranchRef $releaseRef -Version $version -Commit $refreshed } 'must be greater than the base version'
         }
         finally {
             $env:REFRESH_RELEASE_BRANCH = $savedRefresh
             $env:EXPECTED_DEV_COMMIT = $savedExpected
+            $env:BUILD_BUILDID = $savedBuildId
+            $env:SYSTEM_COLLECTIONURI = $savedCollection
         }
     } $fixtureRoot $pipeline
     Write-Host 'Unpublished release branch refresh tests passed.'
