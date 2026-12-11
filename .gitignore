@@ -282,9 +282,6 @@ local.settings.json
 bin/
 obj/
 
-# Certificate files (downloaded dynamically)
-confluent_cloud_cacert.pem
-
 # Python compiled files
 *.pyc
 __pycache__/

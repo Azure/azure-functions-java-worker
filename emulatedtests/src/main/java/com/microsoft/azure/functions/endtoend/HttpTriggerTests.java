@@ -7,19 +7,9 @@ import java.awt.*;
 import java.util.*;
 
 import com.google.gson.Gson;
-import org.apache.http.HttpResponse;
-import org.apache.http.client.methods.HttpGet;
-import org.apache.http.impl.client.CloseableHttpClient;
-import org.apache.http.impl.client.HttpClients;
-
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
-
-import java.io.InputStream;
-import com.google.common.io.CharStreams;
-import java.io.IOException;
-import java.io.InputStreamReader;
 
 import org.apache.commons.lang3.SystemUtils;
 
@@ -48,8 +38,6 @@ public class HttpTriggerTests {
             }
         }
 
-        get("https://httpstat.us/200");
-
         if (name == null ) {
             return request.createResponseBuilder(HttpStatus.BAD_REQUEST).body("Please pass a name on the query string or in the request body").build();
         }
@@ -57,18 +45,6 @@ public class HttpTriggerTests {
             return request.createResponseBuilder(HttpStatus.INTERNAL_SERVER_ERROR).body("AzureWebJobsStorage is empty").build();
         } 
         return request.createResponseBuilder(HttpStatus.OK).body("Hello, " + name).build();
-    }
-
-    private static String get(String url) throws IOException {
-        CloseableHttpClient httpClient = HttpClients.createDefault();
-        HttpGet httpGet = new HttpGet(url);
-        httpGet.setHeader("Accept", "application/json");
-        HttpResponse response = httpClient.execute(httpGet);
-        InputStream content = response.getEntity().getContent();
-        String body = CharStreams.toString(new InputStreamReader(content));
-        content.close();
-        httpClient.close();
-        return "Response from " + url + " was: " + body;
     }
 
     @FunctionName("HttpTriggerJavaThrows")

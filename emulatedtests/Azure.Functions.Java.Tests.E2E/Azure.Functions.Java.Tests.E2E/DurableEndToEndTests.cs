@@ -2,11 +2,9 @@
 // Licensed under the MIT License. See License.txt in the project root for license information.
 
 using Newtonsoft.Json.Linq;
-using System;
 using System.Net;
 using System.Threading.Tasks;
 using Xunit;
-using System.Threading;
 
 namespace Azure.Functions.Java.Tests.E2E
 {
@@ -26,27 +24,15 @@ namespace Azure.Functions.Java.Tests.E2E
             JObject result = await Utilities.StartOrchestration("StartOrchestration", HttpStatusCode.Created);
             Assert.NotNull(result);
 
-            String statusUrl = result["statusQueryGetUri"].ToString();
-
-            int retryCount = 15;
-            bool success = false;
-            while(retryCount > 0)
+            string statusUrl = result["statusQueryGetUri"].ToString();
+            await Utilities.RetryAsync(async () =>
             {
-
                 result = await Utilities.InvokeUri(statusUrl);
                 string runtimeStatus = result["runtimeStatus"].ToString();
-                Console.WriteLine($"Orchestration is {runtimeStatus}");
-
-                if (runtimeStatus.Equals("Completed")) {
-                    success = true;
-                    break;
-                }
-
-                Thread.Sleep(TimeSpan.FromSeconds(1));
-                retryCount -= 1;
-            }
-
-            Assert.True(success);
+                Assert.NotEqual("Failed", runtimeStatus);
+                Assert.NotEqual("Terminated", runtimeStatus);
+                return runtimeStatus == "Completed";
+            });
         }
     }
 }

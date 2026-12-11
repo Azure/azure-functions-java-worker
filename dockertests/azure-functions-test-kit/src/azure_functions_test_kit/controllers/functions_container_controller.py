@@ -9,13 +9,18 @@ import json
 import os
 import re
 import secrets
+import stat
 import subprocess
 import sys
+import tarfile
 import time
 import uuid
+import zipfile
+from collections import deque
 from contextlib import nullcontext
-from tempfile import TemporaryDirectory
-from typing import Dict, Optional
+from pathlib import PurePosixPath
+from tempfile import TemporaryDirectory, TemporaryFile
+from typing import Dict, Optional, Union
 
 import requests
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -26,8 +31,8 @@ from cryptography.hazmat.primitives import padding
 # Docker constants
 _DOCKER_PATH = "DOCKER_PATH"
 _DOCKER_DEFAULT_PATH = "docker"
-_MESH_IMAGE_URL = "https://mcr.microsoft.com/v2/azure-functions/mesh/tags/list"
-_MESH_IMAGE_REPO = "mcr.microsoft.com/azure-functions/mesh"
+_FLEX_IMAGE_REPO = "mcr.microsoft.com/azure-functions/{}/flexconsumption"
+_FLEX_IMAGE_URL = "https://mcr.microsoft.com/v2/azure-functions/{}/flexconsumption/tags/list"
 _CUSTOM_IMAGE = "CUSTOM_IMAGE"
 _EXTENSION_BUNDLE_SOURCE_URI = "FUNCTIONS_EXTENSIONBUNDLE_SOURCE_URI"
 
@@ -46,7 +51,7 @@ class FunctionsContainerController:
     _azure_web_encryption_key: str = secrets.token_bytes(24).hex().upper()
 
     def __init__(self, container_url: str = None, runtime: str = "python", 
-                 runtime_version: str = "3.9", site_name: Optional[str] = None,
+                 runtime_version: str = "3.13", site_name: Optional[str] = None,
                  host_version: str = "4", worker_directory: Optional[str] = None,
                  docker_flags: list = None, override_docker_flags: bool = False):
         """Initialize the controller.
@@ -71,6 +76,10 @@ class FunctionsContainerController:
         self._host_version = host_version
         self._container_url = container_url.rstrip('/') if container_url else None
         self._container_name = None
+        self._container_id = None
+        self._spawned_container = False
+        self._caller_managed_image = False
+        self._standard_flex_container = False
         self._worker_directory = worker_directory
         self._docker_flags = docker_flags or []
         self._override_docker_flags = override_docker_flags
@@ -89,7 +98,7 @@ class FunctionsContainerController:
         """Create a docker container and record its port.
         
         Args:
-            image: Docker image to use. If None, will find latest mesh image for runtime
+            image: Docker image to use. If None, find the latest Flex image for the runtime
             env: Additional environment variables to set in the container
             
         Returns:
@@ -98,7 +107,10 @@ class FunctionsContainerController:
         if self._container_url:
             raise RuntimeError('Container URL already set. Cannot spawn a new container.')
         
-        # Use custom image or find latest mesh image
+        self._caller_managed_image = bool(image or os.environ.get(_CUSTOM_IMAGE))
+        self._standard_flex_container = not (
+            self._caller_managed_image or self._docker_flags or self._override_docker_flags)
+        # Use custom image or find the latest Flex image
         if image is None:
             image = (os.environ.get(_CUSTOM_IMAGE) or 
                     self._find_latest_mesh_image(self._host_version, self._runtime_version))
@@ -117,9 +129,7 @@ class FunctionsContainerController:
         else:
             # Start with default flags
             run_cmd.extend(["-p", "0:80", "-d"])
-            run_cmd.extend(["--name", self._container_name, "--privileged"])
-            run_cmd.extend(["--cap-add", "SYS_ADMIN"])
-            run_cmd.extend(["--device", "/dev/fuse"])
+            run_cmd.extend(["--name", self._container_name])
             
             # Mount worker directory if provided
             if self._worker_directory:
@@ -137,7 +147,10 @@ class FunctionsContainerController:
             run_cmd.extend(["-e", f"CONTAINER_ENCRYPTION_KEY={self._container_encryption_key}"])
             run_cmd.extend(["-e", "WEBSITE_PLACEHOLDER_MODE=1"])
             run_cmd.extend(["-e", f"WEBSITE_SITE_NAME={self._site_name}"])
-            run_cmd.extend(["-e", "WEBSITE_SKU=Dynamic"])
+            run_cmd.extend(["-e", f"WEBSITE_POD_NAME={self._site_name}"])
+            run_cmd.extend(["-e", "WEBSITE_SKU=FlexConsumption"])
+            run_cmd.extend(["-e", "LEGION_SERVICE_HOST=127.0.0.1"])
+            run_cmd.extend(["-e", "CONTAINER_SPECIALIZATION_CONTEXT_MOUNT_PATH=/tmp"])
             
             # Add AzureWebJobsStorage if available
             storage = os.getenv('AzureWebJobsStorage')
@@ -163,7 +176,7 @@ class FunctionsContainerController:
                     file.write(f'{_EXTENSION_BUNDLE_SOURCE_URI}={bundle_source}\n')
                 run_cmd[2:2] = ['--env-file', env_file]
 
-            print(f"🚀 Spawning container: {' '.join(run_cmd)}")
+            print(f"🚀 Spawning container {self._container_name}")
             run_process = subprocess.run(args=run_cmd,
                                          stdout=subprocess.PIPE,
                                          stderr=subprocess.PIPE)
@@ -172,16 +185,23 @@ class FunctionsContainerController:
             raise RuntimeError(f'Failed to spawn docker container for {image} '
                                f'with name {self._container_name}. '
                                f'stderr: {run_process.stderr.decode()}')
+        container_id = run_process.stdout.decode('utf-8', errors='replace').strip()
+        if not re.fullmatch(r'[0-9a-f]{64}', container_id):
+            raise RuntimeError('Docker started a container but did not return a valid container ID; '
+                               'manual cleanup may be required.')
+        self._container_id = container_id
+        self._spawned_container = True
 
         # Wait for the port to be exposed
         time.sleep(3)
 
         # Acquire the port number of the container
-        port_cmd = [self._docker_cmd, "port", self._container_name]
+        port_cmd = [self._docker_cmd, "port", self._container_id]
         port_process = subprocess.run(args=port_cmd,
                                       stdout=subprocess.PIPE,
                                       stderr=subprocess.PIPE)
         if port_process.returncode != 0:
+            self.safe_kill_container()
             raise RuntimeError(f'Failed to acquire port for {self._container_name}. '
                                f'stderr: {port_process.stderr.decode()}')
         
@@ -198,10 +218,10 @@ class FunctionsContainerController:
 
     def get_container_logs(self) -> str:
         """Get container logs (stdout and stderr merged)"""
-        if not self._container_name:
+        if not self._container_id:
             raise RuntimeError('No container spawned. Call spawn_container() first.')
         
-        get_logs_cmd = [self._docker_cmd, "logs", self._container_name]
+        get_logs_cmd = [self._docker_cmd, "logs", self._container_id]
         get_logs_process = subprocess.run(args=get_logs_cmd,
                                           stdout=subprocess.PIPE,
                                           stderr=subprocess.PIPE)
@@ -210,11 +230,11 @@ class FunctionsContainerController:
         return get_logs_process.stdout.decode('utf-8')
 
     def safe_kill_container(self) -> bool:
-        """Kill a container by its name. Returns True on success."""
-        if not self._container_name:
+        """Remove the container created by this controller. Returns True on success."""
+        if not self._container_id or not self._spawned_container:
             return False
         
-        kill_cmd = [self._docker_cmd, "rm", "-f", self._container_name]
+        kill_cmd = [self._docker_cmd, "rm", "-f", self._container_id]
         kill_process = subprocess.run(args=kill_cmd, stdout=subprocess.DEVNULL)
         exit_code = kill_process.returncode
 
@@ -222,13 +242,15 @@ class FunctionsContainerController:
             del self._ports[self._container_name]
         
         if exit_code == 0:
+            self._spawned_container = False
+            self._container_id = None
             print(f"🗑️ Container {self._container_name} removed")
         
         return exit_code == 0
 
     def _find_latest_mesh_image(self, host_major: str, runtime_version: str) -> str:
         """
-        Return the tag for the most recent mesh image that starts with
+        Return the tag for the most recent Flex image that starts with
         <host_major> and matches the runtime.
         
         Example tag for Java: 4.1040.100-0-java21
@@ -246,21 +268,26 @@ class FunctionsContainerController:
             rf'{re.escape(host_major)}\.\d+\.\d+-\d+-{re.escape(runtime_suffix)}$'
         )
 
-        response = requests.get(_MESH_IMAGE_URL, timeout=10)
+        python_version = re.fullmatch(r"3\.(\d+)", runtime_version) if self._runtime == "python" else None
+        os_type = "noble" if (
+            (self._runtime == "java" and runtime_version in ("8", "25")) or
+            (python_version is not None and int(python_version.group(1)) >= 14)
+        ) else "bookworm"
+        image_repo = _FLEX_IMAGE_REPO.format(os_type)
+        response = requests.get(_FLEX_IMAGE_URL.format(os_type), timeout=10)
         if not response.ok:
             raise RuntimeError(
                 f'Failed to query latest image for v{host_major} {runtime_suffix}. '
                 f'Status {response.status_code}'
             )
 
-        # Strip "-upgrade" from any temporary tags
-        tags = [t.removesuffix("-upgrade") for t in response.json().get("tags", [])]
+        tags = response.json().get("tags", [])
 
         # Keep only tags that match host_major and runtime
         candidates = [t for t in tags if tag_pattern.match(t)]
         if not candidates:
             raise RuntimeError(
-                f'No mesh image found for v{host_major} {runtime_suffix}.'
+                f'No Flex image found for v{host_major} {runtime_suffix} in {image_repo}.'
             )
 
         def _numeric_key(tag: str) -> tuple:
@@ -269,24 +296,33 @@ class FunctionsContainerController:
             return tuple(int(piece) for piece in numeric_part.split("."))
 
         latest_tag = max(candidates, key=_numeric_key)
-        image_tag = f"{_MESH_IMAGE_REPO}:{latest_tag}"
+        image_tag = f"{image_repo}:{latest_tag}"
         self._mesh_images[cache_key] = image_tag
         
-        print(f"📦 Found latest mesh image: {image_tag}")
+        print(f"📦 Found latest Flex image: {image_tag}")
         return image_tag
 
-    def assign_container(self, env: Dict[str, str] = {}):
+    def assign_container(self, env: Optional[Dict[str, str]] = None,
+                         package_path: Optional[Union[str, os.PathLike]] = None):
         """Make a POST request to /admin/instance/assign to specialize the
         container with the given environment variables.
         
         Args:
             env: Environment variables to set in the container
+            package_path: Local ZIP to stage before Flex specialization
         """
+        env = dict(env or {})
+        if package_path and not (self._standard_flex_container and self._spawned_container):
+            raise ValueError("Local ZIP staging requires a standard isolated Flex container")
+        if (not package_path and not self._container_url and not self._caller_managed_image and
+                (env.get("SCM_RUN_FROM_PACKAGE") or env.get("WEBSITE_RUN_FROM_PACKAGE"))):
+            raise ValueError("Flex specialization requires a local ZIP package_path")
         # Add compulsory fields in specialization context
         env["FUNCTIONS_EXTENSION_VERSION"] = f"~{self._host_version}"
         env["FUNCTIONS_WORKER_RUNTIME"] = self._runtime
         env["FUNCTIONS_WORKER_RUNTIME_VERSION"] = self._runtime_version
         env["WEBSITE_SITE_NAME"] = self._site_name
+        env["WEBSITE_POD_NAME"] = self._site_name
         env["WEBSITE_HOSTNAME"] = f"{self._site_name}.azurewebsites.com"
         env["AzureWebEncryptionKey"] = self._azure_web_encryption_key
 
@@ -295,9 +331,6 @@ class FunctionsContainerController:
         print(f"🔍 DEBUG: Runtime Version: {self._runtime_version}")
         print(f"🔍 DEBUG: Site Name: {self._site_name}")
         
-        scm_package = env.get("SCM_RUN_FROM_PACKAGE", "NOT_SET")
-        print(f"🔍 DEBUG: SCM_RUN_FROM_PACKAGE: {scm_package}")
-
         # Wait for the container to be ready
         print("⏳ Waiting for container to be ready...")
         max_retries = 360
@@ -317,9 +350,11 @@ class FunctionsContainerController:
         else:
             raise RuntimeError(f'Container at {self.url} did not become ready in time')
 
+        if package_path:
+            self._mount_package_in_container(package_path)
+
         # Send the specialization context via a POST request
         print("📤 Sending specialization context...")
-        print(env)
         req = requests.Request(
             method="POST",
             url=f"{self.url}/admin/instance/assign",
@@ -337,6 +372,143 @@ class FunctionsContainerController:
         
         print("✅ Container assignment successful!")
         return response
+
+    def _mount_package_in_container(self, package_path: Union[str, os.PathLike]) -> None:
+        """Stage a ZIP's contents before the Flex host specializes."""
+        if not (self._standard_flex_container and self._spawned_container and self._container_id):
+            raise RuntimeError("A standard isolated Flex container is required to stage a ZIP package")
+        if not zipfile.is_zipfile(package_path):
+            raise ValueError(f"Function app package is not a ZIP archive: {package_path}")
+        with zipfile.ZipFile(package_path) as package, TemporaryFile() as staging:
+            entries = {}
+            for entry in package.infolist():
+                name = entry.filename.replace("\\", "/")
+                path = PurePosixPath(name)
+                if not path.parts and (name.endswith("/") or (
+                        entry.create_system == 3 and stat.S_ISDIR(entry.external_attr >> 16))):
+                    continue
+                if path.is_absolute() or ".." in path.parts or not path.parts:
+                    raise ValueError(f"Unsafe package path: {entry.filename}")
+
+                unix_attributes = entry.external_attr >> 16 if entry.create_system == 3 else 0
+                file_type = stat.S_IFMT(unix_attributes)
+                if file_type not in (0, stat.S_IFREG, stat.S_IFDIR, stat.S_IFLNK):
+                    raise ValueError(f"Unsupported package entry: {entry.filename}")
+                is_dir = name.endswith("/") or file_type == stat.S_IFDIR
+                if is_dir and file_type in (stat.S_IFREG, stat.S_IFLNK):
+                    raise ValueError(f"Invalid package directory: {entry.filename}")
+                kind = "directory" if is_dir else "symlink" if file_type == stat.S_IFLNK else "file"
+                mode = (unix_attributes & 0o777) if unix_attributes else (0o755 if is_dir else 0o644)
+                link_target = None
+                if kind == "symlink":
+                    if entry.file_size > 4096:
+                        raise ValueError(f"Package symlink target is too long: {entry.filename}")
+                    link_target = package.read(entry).decode("utf-8")
+                    if not link_target or "\0" in link_target or link_target.startswith("/"):
+                        raise ValueError(f"Unsafe package symlink: {entry.filename}")
+                if path in entries:
+                    raise ValueError(f"Duplicate package path: {entry.filename}")
+                entries[path] = (entry, kind, mode, link_target)
+
+            for path in list(entries):
+                for parent in path.parents:
+                    if not parent.parts:
+                        break
+                    if parent in entries and entries[parent][1] != "directory":
+                        raise ValueError(f"Package path has a non-directory parent: {path}")
+                    if parent not in entries:
+                        entries[parent] = (None, "directory", 0o755, None)
+
+            for path, (_, kind, _, link_target) in entries.items():
+                if kind != "symlink":
+                    continue
+                pending = deque((*path.parent.parts, *PurePosixPath(link_target).parts))
+                resolved = []
+                expansions = 1
+                while pending:
+                    part = pending.popleft()
+                    if part == "..":
+                        if not resolved:
+                            raise ValueError(f"Unsafe package symlink: {path}")
+                        resolved.pop()
+                        continue
+                    resolved.append(part)
+                    target = entries.get(PurePosixPath(*resolved))
+                    if target is None:
+                        raise ValueError(f"Package symlink target is not in the archive: {path}")
+                    if target[1] == "symlink":
+                        expansions += 1
+                        if expansions > 40:
+                            raise ValueError(f"Package symlink chain is cyclic or too long: {path}")
+                        resolved.pop()
+                        pending.extendleft(reversed(PurePosixPath(target[3]).parts))
+                    elif pending and target[1] != "directory":
+                        raise ValueError(f"Package symlink target is not a directory: {path}")
+                requires_directory = (link_target.endswith("/") or
+                                      link_target.rsplit("/", 1)[-1] in (".", ".."))
+                if requires_directory and resolved and entries[PurePosixPath(*resolved)][1] != "directory":
+                    raise ValueError(f"Package symlink target is not a directory: {path}")
+
+            def execute(command):
+                result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                if result.returncode:
+                    raise RuntimeError(
+                        f"Failed to stage function app package: {result.stderr.decode(errors='replace')}"
+                    )
+                return result.stdout.decode(errors="replace").strip()
+
+            root = "/home/site/wwwroot"
+            mounts = json.loads(execute([self._docker_cmd, "inspect", "--format", "{{json .Mounts}}",
+                                         self._container_id]))
+            root_path = PurePosixPath(root)
+            for mount in mounts:
+                destination = PurePosixPath(mount["Destination"])
+                if destination == root_path or destination in root_path.parents:
+                    raise RuntimeError(f"Function app root must not be mounted: {destination}")
+            execute([self._docker_cmd, "exec", "-u", "0", self._container_id, "mkdir", "-p", root])
+            resolved_root = execute([self._docker_cmd, "exec", "-u", "0", self._container_id,
+                                     "readlink", "-f", root])
+            if resolved_root != root:
+                raise RuntimeError(f"Function app root must not be a symlink: {resolved_root}")
+            existing = execute([self._docker_cmd, "exec", "-u", "0", self._container_id,
+                                "find", "-H", root, "-mindepth", "1", "-maxdepth", "1", "-print", "-quit"])
+            if existing:
+                raise RuntimeError(f"Function app root must be empty before staging: {existing}")
+            user = execute([self._docker_cmd, "exec", self._container_id, "id", "-u"])
+            group = execute([self._docker_cmd, "exec", self._container_id, "id", "-g"])
+            owner = (f"{user}:{group}" if user != "0" else
+                     execute([self._docker_cmd, "exec", self._container_id,
+                              "stat", "-L", "-c", "%u:%g", root]))
+            if not re.fullmatch(r"\d+:\d+", owner):
+                raise RuntimeError(f"Failed to determine function app owner: {owner}")
+            uid, gid = (int(value) for value in owner.split(":"))
+
+            with tarfile.open(fileobj=staging, mode="w") as archive:
+                for path, (entry, kind, mode, link_target) in sorted(
+                        entries.items(), key=lambda item: (item[1][1] != "directory", len(item[0].parts))):
+                    member = tarfile.TarInfo(str(path))
+                    member.uid, member.gid, member.mode = uid, gid, mode
+                    if kind == "directory":
+                        member.type = tarfile.DIRTYPE
+                        archive.addfile(member)
+                    elif kind == "symlink":
+                        member.type = tarfile.SYMTYPE
+                        member.linkname = link_target
+                        archive.addfile(member)
+                    else:
+                        member.size = entry.file_size
+                        with package.open(entry) as source:
+                            archive.addfile(member, source)
+
+            staging.seek(0)
+            result = subprocess.run(
+                [self._docker_cmd, "exec", "-i", "-u", "0", self._container_id,
+                 "tar", "--keep-old-files", "--numeric-owner", "--same-owner", "-x", "-f", "-", "-C", root],
+                stdin=staging, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if result.returncode:
+                raise RuntimeError(
+                    f"Failed to stage function app package: {result.stderr.decode(errors='replace')}"
+                )
 
     def wait_for_host_running(self, timeout: int = 120, check_interval: int = 5) -> bool:
         """Wait for the Azure Functions host to reach 'Running' state.

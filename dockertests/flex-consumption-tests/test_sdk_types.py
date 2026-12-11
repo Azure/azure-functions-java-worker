@@ -7,7 +7,7 @@ processed during both WorkerInit and FunctionEnvironmentReload.
 
 import pytest
 import time
-from azure_functions_test_kit import LinuxConsumptionTestEnvironment
+from azure_functions_test_kit import FlexConsumptionTestEnvironment
 
 
 # Configuration
@@ -24,7 +24,10 @@ EXPECTED_RELOAD_TRUE_NONSENSE = f"Initialized SDK types enabled flag: true (from
 @pytest.fixture
 def test_env():
     """Create a fresh test environment for each test"""
-    with LinuxConsumptionTestEnvironment(apps_to_upload=[APP_NAME]) as env:
+    with FlexConsumptionTestEnvironment(apps_to_upload=[]) as env:
+        if env.use_azurite:
+            env.blob_service_client.create_container("unprocessed-pdf")
+            env.blob_service_client.create_container("processed-pdf")
         yield env
 
 
@@ -37,10 +40,7 @@ def verify_sdk_types_logs(test_env, sdk_types_value, expected_reload_line):
         sdk_types_value: Value for JAVA_ENABLE_SDK_TYPES env var (None to omit)
         expected_reload_line: Expected log line from FunctionEnvironmentReload
     """
-    # Get app URL and build environment variables
-    app_url = test_env.get_blob_sas_url(APP_NAME)
     env_vars = {
-        'SCM_RUN_FROM_PACKAGE': app_url,
         'AzureWebJobsStorage': test_env.docker_storage_connection_string
     }
     
@@ -49,7 +49,8 @@ def verify_sdk_types_logs(test_env, sdk_types_value, expected_reload_line):
         env_vars['JAVA_ENABLE_SDK_TYPES'] = sdk_types_value
     
     # Assign container with environment variables
-    test_env.functions_controller.assign_container(env=env_vars)
+    test_env.functions_controller.assign_container(
+        env=env_vars, package_path=test_env.apps_directory / f"{APP_NAME}.zip")
     
     # Wait for functions to be loaded
     assert test_env.functions_controller.wait_for_host_running(timeout=360), \
@@ -66,7 +67,10 @@ def verify_sdk_types_logs(test_env, sdk_types_value, expected_reload_line):
     
     for attempt in range(max_retries):
         logs = test_env.functions_controller.get_container_logs()
-        matches = [line for line in logs.split('\n') if "Initialized SDK types enabled flag" in line]
+        reload_index = logs.rfind("FunctionEnvironmentReloadRequest received by the Java worker")
+        specialized_logs = logs[reload_index:] if reload_index >= 0 else ""
+        matches = [line for line in specialized_logs.split('\n')
+                   if "Initialized SDK types enabled flag" in line]
         
         print(f"Attempt: {attempt}, found {len(matches)} matches")
         

@@ -19,6 +19,7 @@ namespace Azure.Functions.Java.Tests.E2E
         public static string InputBindingQueueNameMetadata = "test-input-java-metadata";
         public static string OutputBindingQueueNameMetadata = "test-output-java-metadata";
         public static string TestQueueMessage = "Hello, World";
+        public const string EventGridTriggerOutputQueueName = "test-eventgrid-trigger-java";
 
         //Blob tests
         public static string TriggerInputBindingBlobContainer = "test-triggerinput-java-new";

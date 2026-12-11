@@ -5,7 +5,7 @@ parameters:
 
 jobs:
   - job: "TestDocker"
-    displayName: 'Docker Integration Tests - Linux'
+    displayName: 'Docker Integration Tests - Flex Consumption'
 
     pool:
       name: ${{ parameters.poolName }}
@@ -37,15 +37,18 @@ jobs:
           javaVersion: '21'
           JDK_DOWNLOAD_LINK: 'https://aka.ms/download-jdk/microsoft-jdk-$(JDK21_LINUX_VERSION)-linux-x64.tar.gz'
           JAVA_VERSION: 'microsoft-jdk-$(JDK21_LINUX_VERSION)-linux-x64'
+        Java-25:
+          javaVersion: '25'
+          JDK_DOWNLOAD_LINK: 'https://aka.ms/download-jdk/microsoft-jdk-$(JDK25_LINUX_VERSION)-linux-x64.tar.gz'
+          JAVA_VERSION: 'microsoft-jdk-$(JDK25_LINUX_VERSION)-linux-x64'
 
     steps:
-      # The -min image ships no Maven. squashfs-tools backs the packaging in build-apps.ps1, and
-      # python3-venv provides the venv module the pip steps below rely on.
+      # The -min image ships no Maven, and python3-venv provides the venv module.
       - bash: |
           set -e
           sudo apt-get update
           # Allow the agent's unattended upgrades up to five minutes to release dpkg locks.
-          sudo apt-get -o DPkg::Lock::Timeout=300 install -y maven squashfs-tools python3-venv
+          sudo apt-get -o DPkg::Lock::Timeout=300 install -y maven python3-venv
         displayName: 'Install build tools'
 
       # Maven resolves plugins and extensions before a pom's repositories are honored. Install the

@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 """
-Linux Consumption test environment.
+Flex Consumption test environment.
 """
 import os
 import uuid
@@ -15,8 +15,8 @@ from ..controllers.azurite_container_controller import AzuriteContainerControlle
 from ..controllers.functions_container_controller import FunctionsContainerController
 
 
-class LinuxConsumptionTestEnvironment:
-    """Test environment for Linux Consumption plan."""
+class FlexConsumptionTestEnvironment:
+    """Test environment for the Flex Consumption plan."""
     
     # Supported app package extensions
     SUPPORTED_EXTENSIONS = ['.zip', '.squashfs']
@@ -65,7 +65,7 @@ class LinuxConsumptionTestEnvironment:
         self.runtime_version = runtime_version or os.getenv('FUNCTIONS_TEST_RUNTIME_VERSION', '21')
         self.host_version = host_version or os.getenv('FUNCTIONS_TEST_HOST_VERSION', '4')
         
-        self.apps_directory = Path(apps_directory or os.getenv('FUNCTIONS_TEST_APPS_DIR', './apps'))
+        self.apps_directory = Path(apps_directory or os.getenv('FUNCTIONS_TEST_APPS_DIR', './app-packages'))
         self.apps_to_upload = apps_to_upload  # List of specific files to upload, or None for all
         self.apps_container_name = apps_container_name
         self.docker_flags = docker_flags or []
@@ -141,38 +141,33 @@ class LinuxConsumptionTestEnvironment:
             )
         return self._blob_service_client
 
-    def start(self) -> 'LinuxConsumptionTestEnvironment':
+    def start(self) -> 'FlexConsumptionTestEnvironment':
         """Start the test environment (storage and Functions container)."""
         print(f"🚀 Starting test environment '{self.environment_id}'...")
-        
-        # Start Azurite if needed
-        if self.use_azurite:
-            print("🐳 Starting Azurite emulator...")
-            self.azurite.spawn_container()
-            print(f"📡 Azurite connection string: {self.storage_connection_string[:100]}...")
-        
-        # Create blob container
-        self._ensure_blob_container()
-        
-        # Generate container SAS token
-        self._generate_container_sas()
-        
-        # Upload app packages
-        self._upload_app_packages()
-        
-        # Initialize and spawn Functions container
-        print("🐳 Starting Functions container...")
-        # Use environment_id as suffix
-        functions_container_name = f"functions-{self.environment_id}"
-        self.functions_controller = FunctionsContainerController(
-            runtime=self.runtime,
-            runtime_version=self.runtime_version,
-            host_version=self.host_version,
-            site_name=functions_container_name,
-            worker_directory=self.worker_directory,
-            docker_flags=self.docker_flags
-        )
-        self.functions_controller.spawn_container()
+
+        try:
+            if self.use_azurite:
+                print("🐳 Starting Azurite emulator...")
+                self.azurite.spawn_container()
+
+            self._ensure_blob_container()
+            self._generate_container_sas()
+            self._upload_app_packages()
+
+            print("🐳 Starting Functions container...")
+            functions_container_name = f"functions-{self.environment_id}"
+            self.functions_controller = FunctionsContainerController(
+                runtime=self.runtime,
+                runtime_version=self.runtime_version,
+                host_version=self.host_version,
+                site_name=functions_container_name,
+                worker_directory=self.worker_directory,
+                docker_flags=self.docker_flags
+            )
+            self.functions_controller.spawn_container()
+        except BaseException:
+            self.stop()
+            raise
         
         print(f"✅ Test environment '{self.environment_id}' ready")
         return self
@@ -298,7 +293,7 @@ class LinuxConsumptionTestEnvironment:
             # Generate SAS URL for this blob
             blob_url = self.get_blob_sas_url(blob_name, self.apps_container_name)
             self._uploaded_apps[blob_name] = blob_url  # Store with full name including extension
-            print(f"   ✅ Uploaded: {blob_url}")
+            print(f"   ✅ Uploaded: {blob_name}")
         
         print(f"✅ Uploaded {len(app_files)} app package(s)")
 
