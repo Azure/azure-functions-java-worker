@@ -1,17 +1,15 @@
 # Spring Cloud Function in Azure
 
-This article guides you through using [Spring Cloud Functions](https://spring.io/projects/spring-cloud-function) to develop a Java function and publish it to Azure Functions. When you're done, your function code runs on the [Consumption Plan](/azure/azure-functions/functions-scale#consumption-plan) in Azure and can be triggered using an HTTP request.
-
-[!INCLUDE [quickstarts-free-trial-note](../../includes/quickstarts-free-trial-note.md)]
+This article guides you through using [Spring Cloud Functions](https://spring.io/projects/spring-cloud-function) to develop a Java function and publish it to Azure Functions. When you're done, your function code runs on the [Consumption Plan](https://learn.microsoft.com/azure/azure-functions/functions-scale#consumption-plan) in Azure and can be triggered using an HTTP request.
 
 ## Prerequisites
 
 To develop functions using Java, you must have the following installed:
 
-- [Java Developer Kit](../fundamentals/java-support-on-azure.md), version 11
+- [Java Developer Kit](https://learn.microsoft.com/azure/developer/java/fundamentals/java-support-on-azure), version 11
 - [Apache Maven](https://maven.apache.org), version 3.0 or higher
-- [Azure CLI](/cli/azure)
-- [Azure Functions Core Tools](/azure/azure-functions/functions-run-local#v4) version 4
+- [Azure CLI](https://learn.microsoft.com/cli/azure)
+- [Azure Functions Core Tools](https://learn.microsoft.com/azure/azure-functions/functions-run-local#v4) version 4
 
 > [!IMPORTANT]
 > 1. You must set the JAVA_HOME environment variable to the install location of the JDK to complete this quickstart.
@@ -322,10 +320,6 @@ The Function should answer you with a `Greeting` object, still in JSON format:
 }
 ```
 
-Here's a screenshot of the cURL request on the top of the screen, and the local Azure Function at the bottom:
-
-![Azure Function running locally][RFL01]
-
 ## Debug the Function locally
 
 The following sections describe how to debug the function.
@@ -333,8 +327,6 @@ The following sections describe how to debug the function.
 ### Debug using Intellij IDEA
 
 Open the project in Intellij IDEA, then create a **Remote JVM Debug** run configuration to attach. For more information, see [Tutorial: Remote debug](https://www.jetbrains.com/help/idea/tutorial-remote-debug.html).
-
-![Create a Remote JVM Debug run configuration][create-remote-jvm-debug-run-configuration]
 
 Run the application with the following command:
 
@@ -437,9 +429,4 @@ Congratulations, you have a Spring Cloud Function running on Azure Functions! Fo
 To learn more about Spring and Azure, continue to the Spring on Azure documentation center.
 
 > [!div class="nextstepaction"]
-> [Spring on Azure](./index.yml)
-
-<!-- IMG List -->
-
-[RFL01]: media/getting-started-with-spring-cloud-function-in-azure/RFL01.png
-[create-remote-jvm-debug-run-configuration]: media/getting-started-with-spring-cloud-function-in-azure/create-remote-jvm-debug-run-configuration.png
+> [Spring on Azure](https://learn.microsoft.com/azure/developer/java/spring-framework/)
